@@ -1,3 +1,7 @@
+// Release builds are GUI executables: no console window opens next to the
+// tray app. CLI subcommands borrow the terminal they were started from.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
@@ -11,11 +15,19 @@ use orrery::ipc::{self, Request, Response};
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn main() -> anyhow::Result<()> {
+    // Before any window or monitor call: otherwise the desktop windows are
+    // created with virtualized (DPI-unaware) coordinates.
+    #[cfg(windows)]
+    orrery::win::set_process_dpi_awareness();
+
     let invocation = Cli::parse();
     let Some(command) = invocation.command else {
         // No command: open the GUI, hidden in the tray when autostart asks.
         return orrery::run(invocation.minimized);
     };
+    // A GUI-subsystem release build has no console of its own; attach to the
+    // terminal that ran the command so its output is visible.
+    attach_parent_console();
 
     let request = match command {
         // Diagnostics never start the app just to answer: see `diagnose`.
@@ -37,6 +49,25 @@ fn main() -> anyhow::Result<()> {
         Response::Error(error) => anyhow::bail!(error),
     }
 }
+
+/// Attach to the terminal that started this process so CLI output is visible.
+///
+/// Release builds use the `windows` subsystem and have no console of their
+/// own, so `println!` would go nowhere when the command is run from a
+/// terminal. Debug builds already have a console and do nothing here.
+#[cfg(all(windows, not(debug_assertions)))]
+fn attach_parent_console() {
+    use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
+
+    // SAFETY: no pointers cross the FFI boundary. Failure means there is no
+    // parent console (or one is already attached), which is fine.
+    unsafe {
+        let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
+
+#[cfg(not(all(windows, not(debug_assertions))))]
+fn attach_parent_console() {}
 
 /// Print diagnostics: from the running instance when there is one, otherwise
 /// straight from this machine. Never starts the app.

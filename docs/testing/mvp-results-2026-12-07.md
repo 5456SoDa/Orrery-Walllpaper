@@ -32,7 +32,7 @@ keeps the plan's date; the machine runs in UTC+7. Checklist:
 | 8 | Missing mpv DLL | PASS | App started and warned clearly; video engines skipped |
 | 9 | 32-bit x86 VM | DEFERRED | Explicitly out of the MVP scope per the plan |
 | 10 | 100 pause/resume cycles | PASS (baseline) | Working Set settles, private bytes flat; engines absent, video acceptance OPEN |
-| 11 | Display scaling (HiDPI) | FAIL | Window 1536x864 on 1920x1080 at 125% DPI - tracked bug |
+| 11 | Display scaling (HiDPI) | PASS (re-checked) | Fixed: process is PerMonitorV2-aware before any window/monitor call; `OrreryWallpaper` now measures 1920x1080 at 125% |
 
 ## Details
 
@@ -169,19 +169,28 @@ Caveat: no mpv engines are loaded on this machine, so engine-side memory is
 not exercised; this covers the app, UI and IPC paths. The engine-memory
 acceptance remains OPEN until a real `mpv-2.dll` is present.
 
-### 11. Display scaling (HiDPI) - FAIL (tracked bug)
+### 11. Display scaling (HiDPI) - PASS (re-checked after the fix)
 
-On the 1920x1080 monitor at 125% DPI the `OrreryWallpaper` window measures
-**1536x864** physical pixels (measured with a DPI-aware process; `Progman` is
-1920x1080), so a wallpaper would cover only 64% of the screen area. Evidence
-that the app changes DPI awareness mid-process: the startup log says
-`monitor: \\.\DISPLAY1 1536x864`, while an in-process `orrery diagnose`
-afterwards says 1920x1080. The wallpaper windows are created before Slint makes
-the process DPI-aware (the Task 12 "DPI ordering" minor).
+Original run: on the 1920x1080 monitor at 125% DPI the `OrreryWallpaper` window
+measured **1536x864** physical pixels (measured with a DPI-aware process;
+`Progman` is 1920x1080), so a wallpaper would cover only 64% of the screen
+area. Evidence that the app changed DPI awareness mid-process: the startup log
+said `monitor: \\.\DISPLAY1 1536x864`, while an in-process `orrery diagnose`
+afterwards said 1920x1080. The wallpaper windows were created before Slint made
+the process DPI-aware.
 
-Tracked as an open bug for the final whole-branch review; the DPI code is not
-changed in this acceptance task. Reproduce: start `orrery.exe` on a scaled
-display and compare the `OrreryWallpaper` HWND rect with the monitor rect.
+Re-check on the same machine (1920x1080, 125%), after declaring
+`DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2` as the first thing in `main`:
+
+- Startup log: `monitor: \\.\DISPLAY1 1920x1080 (primary)` - physical pixels
+  from the very first enumeration.
+- `orrery diagnose` in a fresh process: `\\.\DISPLAY1 1920x1080 (primary)`.
+- `OrreryWallpaper` HWND measured from a DPI-aware measuring process:
+  **1920x1080 at (0,0)**, parent `Progman` - it covers the whole monitor.
+- Closing the settings window (WM_CLOSE) leaves the app running and IPC
+  answering (`run_event_loop_until_quit` + hide-on-close).
+
+Re-run on other scales (150%) and multi-monitor layouts when available.
 
 ## Sign-off
 
@@ -201,8 +210,8 @@ display and compare the `OrreryWallpaper` HWND rect with the monitor rect.
   roadmap.
 - 9 32-bit x86 VM - plan: deferred by the MVP scope; add x86 VM results if it
   stays in scope.
-- 11 Display scaling - plan: fix the DPI-ordering bug, then re-test at 125%
-  and 150%.
+- 11 Display scaling - fixed and re-verified at 125% (1920x1080 wallpaper window);
+  re-test at 150% and on multi-monitor layouts when available.
 - 2 and 8 pass; 6 and 10 pass as baselines only.
 
 ## Commands run for the record
@@ -213,3 +222,7 @@ display and compare the `OrreryWallpaper` HWND rect with the monitor rect.
 - `cargo test --test tray_lifecycle -- --ignored` - pass (interactive desktop)
 - `scripts\measure-idle.ps1` - PASS / FAIL / not-running paths all exercised
 - DPI check: DPI-aware `GetWindowRect` of `OrreryWallpaper` vs `Progman` (see item 11)
+- DPI re-check after the fix: start `orrery.exe --minimized`, then a PMv2-aware
+  PowerShell `EnumChildWindows`/`GetWindowRect` shows `OrreryWallpaper` 1920x1080
+  on the 1920x1080 monitor; `WM_CLOSE` on the settings window keeps the app and
+  its IPC server alive

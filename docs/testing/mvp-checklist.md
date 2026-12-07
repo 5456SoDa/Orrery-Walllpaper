@@ -138,10 +138,10 @@ results file records them as deferred.
 
 How to check: on a scaled display, start the app and compare the
 `OrreryWallpaper` window rect (measured from a DPI-aware process) with the
-monitor rect. Known bug on the 125% test machine (see the 2026-12-07 results):
-the window measures 1536x864 physical on a 1920x1080 monitor because the
-wallpaper windows are created before Slint sets DPI awareness. It is tracked for
-the final branch review and this item stays red until it is fixed.
+monitor rect. The 125% failure from the 2026-12-07 results (1536x864 physical
+on a 1920x1080 monitor) is fixed: the process now declares PerMonitorV2
+awareness before creating any window, and the re-check measured 1920x1080.
+100% and 150% scaling are still unchecked.
 
 ## Sign-off
 
