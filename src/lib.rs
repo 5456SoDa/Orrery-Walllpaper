@@ -1,5 +1,7 @@
+pub mod cli;
 pub mod config;
 pub mod engines;
+pub mod ipc;
 pub mod library;
 pub mod rules;
 #[cfg(windows)]
