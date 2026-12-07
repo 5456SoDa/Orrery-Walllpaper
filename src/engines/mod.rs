@@ -2,10 +2,14 @@
 //! that owns one engine per display.
 
 pub mod manager;
+pub mod mpv;
+pub mod mpv_api;
 
 use crate::library::WallpaperEntry;
 
 pub use manager::{Assignment, EngineManager};
+pub use mpv::{LibMpv, MpvEngine, check_dll, dll_path};
+pub use mpv_api::MpvApi;
 
 /// Lifecycle state of a playback engine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
