@@ -10,7 +10,10 @@ keeps the plan's date; the machine runs in UTC+7. Checklist:
   (1536x864 in DPI-unaware coordinates)
 - AMD Ryzen 7 170 (8 cores / 16 logical processors), PowerShell 5.1.26100,
   Rust 1.99.1
-- `mpv-2.dll`: **missing** on this machine (`vendor\mpv\x64\mpv-2.dll` does not exist)
+- `mpv-2.dll`: **missing** on this machine (`vendor\mpv\x64\mpv-2.dll` does not
+  exist). It is a software dependency, not hardware: no trusted copy was
+  available offline, so it was not obtained for this run and **no untrusted DLL
+  was downloaded**. Engine-backed video acceptance therefore stays OPEN.
 - No second monitor, no Windows 10 / x86 machine, no game, no RDP session,
   no way to unplug power from software
 - App under test: debug build `target\debug\orrery.exe` at commit `995c064`
@@ -24,11 +27,12 @@ keeps the plan's date; the machine runs in UTC+7. Checklist:
 | 3 | Monitor unplug/replug | BLOCKED | No second monitor to unplug |
 | 4 | Fullscreen game pause/resume | BLOCKED | No fullscreen game and no mpv engine to observe pause/resume |
 | 5 | Power / RDP rules | BLOCKED | Cannot unplug power or open an RDP session from this run |
-| 6 | Idle CPU while paused | PASS | 0.052% average over 30 s, below the 1% budget |
+| 6 | Idle CPU while paused | PASS (baseline) | 0.052% over 30 s with no engine loaded; engine-backed video acceptance OPEN |
 | 7 | Thai-named path | BLOCKED | No mpv DLL (video) and no HTML engine in the MVP |
 | 8 | Missing mpv DLL | PASS | App started and warned clearly; video engines skipped |
 | 9 | 32-bit x86 VM | DEFERRED | Explicitly out of the MVP scope per the plan |
-| 10 | 100 pause/resume cycles | PASS | Working Set settles, private bytes flat; engines absent (caveat below) |
+| 10 | 100 pause/resume cycles | PASS (baseline) | Working Set settles, private bytes flat; engines absent, video acceptance OPEN |
+| 11 | Display scaling (HiDPI) | FAIL | Window 1536x864 on 1920x1080 at 125% DPI - tracked bug |
 
 ## Details
 
@@ -77,7 +81,9 @@ two-monitor machine.
 ### 4. Fullscreen game - BLOCKED
 
 No fullscreen game is available, and without `mpv-2.dll` there is no playback
-to observe pausing or resuming at the same position.
+to observe pausing or resuming at the same position. The DLL is a software
+dependency that was not obtained (no untrusted DLL was downloaded), so video
+acceptance for this item is OPEN.
 
 Observed indirectly: `orrery diagnose` reported `fullscreen: yes` while a
 fullscreen foreground app (`steamwebhelper.exe`) was active and
@@ -91,7 +97,7 @@ works. The pause/resume action itself is covered by unit tests
 Unplugging the charger or opening an RDP session is not possible from this run.
 The rule decisions are covered by unit tests.
 
-### 6. Idle CPU while paused - PASS
+### 6. Idle CPU while paused - PASS (baseline; video acceptance OPEN)
 
 ```text
 orrery pause
@@ -112,13 +118,15 @@ The script's other paths were also exercised:
   above the 1.0% MVP idle budget. FAIL.` and exit 1.
 
 Caveat: no mpv engines are loaded on this machine, so this measures the
-app/tray/UI/IPC baseline, not a paused video wallpaper.
+app/tray/UI/IPC baseline, not a paused video wallpaper. The "< 1% while a video
+is paused" acceptance remains OPEN until a real `mpv-2.dll` is present.
 
 ### 7. Thai-named path - BLOCKED
 
 Video playback needs `mpv-2.dll` (missing), and HTML wallpapers need the web
 engine, which is not part of the MVP (it is in the roadmap). Nothing could be
-played from a Thai-named path.
+played from a Thai-named path. The DLL was not obtained (no trusted copy
+offline; no untrusted DLL downloaded), so this item stays BLOCKED.
 
 ### 8. Missing mpv DLL - PASS
 
@@ -133,7 +141,8 @@ WARN orrery::app: running without video engines: mpv-2.dll (64-bit) not found at
 
 `orrery diagnose` reports `mpv dll: missing: mpv-2.dll (64-bit) not found ...`.
 The app stayed usable: tray, settings window, `pause`/`resume`/`quit` all
-worked.
+worked. This item deliberately tests the missing-DLL behaviour; it does not
+demonstrate video playback.
 
 ### 9. 32-bit build on x86 VM - DEFERRED
 
@@ -141,7 +150,7 @@ Explicitly deferred out of the MVP by the plan. This x64 machine cannot run an
 x86 VM build. Also note there is no Windows 10 machine and no second monitor
 for additional results.
 
-### 10. 100 pause/resume cycles - PASS
+### 10. 100 pause/resume cycles - PASS (baseline; video acceptance OPEN)
 
 Two batches of `orrery pause` + `orrery resume` (200 cycles total), zero CLI
 failures, app PID 34876 throughout:
@@ -157,19 +166,44 @@ allocation), the second 100 by only 1.4 MB, while private bytes were flat
 (+0.1 MB in the second batch). No sustained growth.
 
 Caveat: no mpv engines are loaded on this machine, so engine-side memory is
-not exercised; this covers the app, UI and IPC paths.
+not exercised; this covers the app, UI and IPC paths. The engine-memory
+acceptance remains OPEN until a real `mpv-2.dll` is present.
 
-## Additional findings (outside the brief's checklist)
+### 11. Display scaling (HiDPI) - FAIL (tracked bug)
 
-**HiDPI window size - FAIL (observed defect).** On the 1920x1080 monitor at
-125% DPI the `OrreryWallpaper` window measures **1536x864** physical pixels
-(measured with a DPI-aware process; `Progman` is 1920x1080), so a wallpaper
-would cover only 64% of the screen area. Evidence that the app changes DPI
-awareness mid-process: the startup log says `monitor: \\.\DISPLAY1 1536x864`,
-while an in-process `orrery diagnose` afterwards says 1920x1080. The wallpaper
-windows are created before Slint makes the process DPI-aware (the Task 12
-"DPI ordering" minor). Reproduce: start `orrery.exe` on a scaled display and
-compare the `OrreryWallpaper` HWND rect with the monitor rect.
+On the 1920x1080 monitor at 125% DPI the `OrreryWallpaper` window measures
+**1536x864** physical pixels (measured with a DPI-aware process; `Progman` is
+1920x1080), so a wallpaper would cover only 64% of the screen area. Evidence
+that the app changes DPI awareness mid-process: the startup log says
+`monitor: \\.\DISPLAY1 1536x864`, while an in-process `orrery diagnose`
+afterwards says 1920x1080. The wallpaper windows are created before Slint makes
+the process DPI-aware (the Task 12 "DPI ordering" minor).
+
+Tracked as an open bug for the final whole-branch review; the DPI code is not
+changed in this acceptance task. Reproduce: start `orrery.exe` on a scaled
+display and compare the `OrreryWallpaper` HWND rect with the monitor rect.
+
+## Sign-off
+
+**Verdict: MVP not fully declarable from this machine.**
+
+- Engine-backed video acceptance (items 4, 6, 7, 10) is **OPEN**: `mpv-2.dll`
+  is absent and no untrusted DLL was downloaded. Plan: install the real 64-bit
+  mpv build and re-run with a video wallpaper.
+- 1 Multi-monitor - plan: re-test on a machine with 2+ monitors (wallpaper on
+  each, per-monitor selection).
+- 3 Monitor unplug/replug - plan: re-test with a second monitor.
+- 4 Fullscreen game - plan: re-test with a fullscreen game and a video
+  wallpaper (needs mpv).
+- 5 Power / RDP - plan: re-test on a notebook on battery and over an RDP
+  session with the rules enabled.
+- 7 Thai-named path - plan: re-test with mpv; HTML needs the web engine
+  roadmap.
+- 9 32-bit x86 VM - plan: deferred by the MVP scope; add x86 VM results if it
+  stays in scope.
+- 11 Display scaling - plan: fix the DPI-ordering bug, then re-test at 125%
+  and 150%.
+- 2 and 8 pass; 6 and 10 pass as baselines only.
 
 ## Commands run for the record
 
@@ -178,3 +212,4 @@ compare the `OrreryWallpaper` HWND rect with the monitor rect.
 - `cargo test --test desktop_attach -- --ignored` - pass (interactive desktop)
 - `cargo test --test tray_lifecycle -- --ignored` - pass (interactive desktop)
 - `scripts\measure-idle.ps1` - PASS / FAIL / not-running paths all exercised
+- DPI check: DPI-aware `GetWindowRect` of `OrreryWallpaper` vs `Progman` (see item 11)

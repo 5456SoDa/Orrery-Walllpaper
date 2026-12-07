@@ -130,8 +130,25 @@ results file records them as deferred.
   A one-off warm-up increase is fine; the Working Set (and private bytes)
   must not keep growing linearly with every further batch of cycles.
 
+### 11. Display scaling (DPI)
+
+- [ ] At 100%, 125% and 150% display scaling the wallpaper window covers the
+      whole monitor (no uncovered strip), and the resolution the app logs at
+      startup matches the monitor's real resolution.
+
+How to check: on a scaled display, start the app and compare the
+`OrreryWallpaper` window rect (measured from a DPI-aware process) with the
+monitor rect. Known bug on the 125% test machine (see the 2026-12-07 results):
+the window measures 1536x864 physical on a 1920x1080 monitor because the
+wallpaper windows are created before Slint sets DPI awareness. It is tracked for
+the final branch review and this item stays red until it is fixed.
+
 ## Sign-off
 
 - [ ] Every item above is PASS, or explicitly deferred by the MVP scope.
+- [ ] No open FAIL: the HiDPI window-size bug (item 11) is fixed or explicitly
+      accepted.
+- [ ] Engine-backed video items were run with a real `mpv-2.dll`; without it
+      they count as OPEN, not PASS.
 - [ ] Every BLOCKED item has a reason and a plan (hardware needed, task fix).
 - [ ] The results file is committed next to this checklist.
