@@ -2,6 +2,8 @@ pub mod config;
 pub mod engines;
 pub mod library;
 pub mod rules;
+#[cfg(windows)]
+pub mod win;
 
 pub fn run() -> anyhow::Result<()> {
     Ok(())
