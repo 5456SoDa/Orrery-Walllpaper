@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::thread::{self, JoinHandle};
 
@@ -43,15 +44,23 @@ pub enum TrayAction {
 /// A running tray icon. Dropping it removes the icon and stops its thread.
 pub struct TrayHandle {
     thread_id: u32,
+    /// Cleared on drop. The message loop checks it because a modal menu loop
+    /// can swallow the `WM_QUIT` meant to wake it.
+    running: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Drop for TrayHandle {
     fn drop(&mut self) {
-        unsafe {
-            let _ = PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
-        }
-        if let Some(thread) = self.thread.take() {
+        self.running.store(false, Ordering::SeqCst);
+        let posted = unsafe { PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0)) };
+        let Some(thread) = self.thread.take() else {
+            return;
+        };
+        // A failed post means the thread's message queue is gone, i.e. it is
+        // already exiting; join would be safe but detaching guarantees that a
+        // stale thread id can never hang the caller.
+        if posted.is_ok() {
             let _ = thread.join();
         }
     }
@@ -62,14 +71,17 @@ impl Drop for TrayHandle {
 /// Every menu choice is sent to `sender` as a [`TrayAction`].
 pub fn spawn_tray(sender: Sender<TrayAction>) -> anyhow::Result<TrayHandle> {
     let (ready_sender, ready_receiver) = channel();
+    let running = Arc::new(AtomicBool::new(true));
+    let thread_running = Arc::clone(&running);
     let thread = thread::Builder::new()
         .name("orrery-tray".to_owned())
-        .spawn(move || run_tray(sender, ready_sender))
+        .spawn(move || run_tray(sender, ready_sender, thread_running))
         .context("spawning the tray thread")?;
 
     match ready_receiver.recv() {
         Ok(Ok(thread_id)) => Ok(TrayHandle {
             thread_id,
+            running,
             thread: Some(thread),
         }),
         Ok(Err(error)) => {
@@ -85,7 +97,11 @@ pub fn spawn_tray(sender: Sender<TrayAction>) -> anyhow::Result<TrayHandle> {
 
 /// Body of the tray thread: build the icon, report the thread id, then run the
 /// message loop until [`TrayHandle`] asks it to quit.
-fn run_tray(sender: Sender<TrayAction>, ready: Sender<anyhow::Result<u32>>) {
+fn run_tray(
+    sender: Sender<TrayAction>,
+    ready: Sender<anyhow::Result<u32>>,
+    running: Arc<AtomicBool>,
+) {
     let thread_id = unsafe { GetCurrentThreadId() };
     let (tray, previous_handler) = match build_tray(&sender) {
         Ok(tray) => tray,
@@ -100,7 +116,7 @@ fn run_tray(sender: Sender<TrayAction>, ready: Sender<anyhow::Result<u32>>) {
         return;
     }
 
-    message_loop();
+    message_loop(&running);
     drop(tray);
     MenuEvent::set_event_handler(previous_handler);
 }
@@ -138,12 +154,16 @@ fn build_tray(sender: &Sender<TrayAction>) -> anyhow::Result<(TrayIcon, Option<M
     Ok((tray, previous_handler))
 }
 
-/// Pump Win32 messages until a `WM_QUIT` arrives.
-fn message_loop() {
+/// Pump Win32 messages until a `WM_QUIT` arrives or `running` is cleared.
+///
+/// The flag is checked on both sides of [`GetMessageW`]: a modal menu loop may
+/// consume the `WM_QUIT` posted by [`TrayHandle::drop`], and the outer loop must
+/// then exit instead of blocking again.
+fn message_loop(running: &AtomicBool) {
     let mut message = MSG::default();
-    loop {
+    while running.load(Ordering::SeqCst) {
         let result = unsafe { GetMessageW(&mut message, None, 0, 0) };
-        if result.0 == 0 || result.0 == -1 {
+        if result.0 == 0 || result.0 == -1 || !running.load(Ordering::SeqCst) {
             break;
         }
         unsafe {
