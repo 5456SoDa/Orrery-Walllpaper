@@ -8,7 +8,7 @@ use anyhow::{Context, anyhow, bail};
 
 use crate::library::WallpaperEntry;
 
-use super::mpv_api::MpvApi;
+use super::mpv_api::{MpvApi, MpvEvent};
 use super::{Engine, EngineState};
 
 /// A video wallpaper engine playing into one monitor's window.
@@ -20,6 +20,8 @@ pub struct MpvEngine<A: MpvApi> {
     initialized: bool,
     muted: bool,
     volume: u8,
+    /// Last playback failure reported by mpv, cleared by a successful load.
+    last_error: Option<String>,
 }
 
 impl<A: MpvApi> MpvEngine<A> {
@@ -32,12 +34,33 @@ impl<A: MpvApi> MpvEngine<A> {
             initialized: false,
             muted: false,
             volume: 100,
+            last_error: None,
         }
     }
 
     /// Mute or unmute the engine's audio; applied on the next load.
     pub fn set_muted(&mut self, muted: bool) {
         self.muted = muted;
+    }
+
+    /// The last playback error reported by mpv, if any.
+    pub fn last_error(&self) -> Option<&str> {
+        self.last_error.as_deref()
+    }
+
+    /// Drain the pending mpv events, folding playback failures into the state.
+    ///
+    /// A non-error end-file event is ignored: our own `stop` produces one and
+    /// the state is already `Idle`, while `loop-file=inf` means a normal end
+    /// should not happen. Error events always surface.
+    fn pump_events(&mut self) -> anyhow::Result<()> {
+        while let Some(event) = self.api.poll_event()? {
+            if let MpvEvent::EndFile { error: Some(error) } = event {
+                self.state = EngineState::Idle;
+                self.last_error = Some(error);
+            }
+        }
+        Ok(())
     }
 
     fn option(&mut self, name: &str, value: &str) -> anyhow::Result<()> {
@@ -49,6 +72,8 @@ impl<A: MpvApi> MpvEngine<A> {
 
 impl<A: MpvApi> Engine for MpvEngine<A> {
     fn load(&mut self, wallpaper: &WallpaperEntry) -> anyhow::Result<()> {
+        self.pump_events()?;
+
         // mpv options such as `wid` are read when the instance initializes, so
         // they are set once, before `init`, and not again for later files.
         if !self.initialized {
@@ -63,14 +88,21 @@ impl<A: MpvApi> Engine for MpvEngine<A> {
             self.initialized = true;
         }
 
+        // `pause` is a persistent property: a wallpaper loaded while paused
+        // would otherwise stay frozen even though the engine reports Playing.
+        self.api
+            .set_property("pause", "false")
+            .context("unpausing mpv")?;
         self.api
             .load_file(&wallpaper.path)
             .with_context(|| format!("loading wallpaper {}", wallpaper.path.display()))?;
         self.state = EngineState::Playing;
+        self.last_error = None;
         Ok(())
     }
 
     fn pause(&mut self) -> anyhow::Result<()> {
+        self.pump_events()?;
         match self.state {
             EngineState::Playing => {
                 self.api
@@ -85,6 +117,7 @@ impl<A: MpvApi> Engine for MpvEngine<A> {
     }
 
     fn resume(&mut self) -> anyhow::Result<()> {
+        self.pump_events()?;
         match self.state {
             EngineState::Paused => {
                 self.api
@@ -99,6 +132,7 @@ impl<A: MpvApi> Engine for MpvEngine<A> {
     }
 
     fn stop(&mut self) -> anyhow::Result<()> {
+        self.pump_events()?;
         if self.state == EngineState::Idle {
             return Ok(());
         }
@@ -108,6 +142,7 @@ impl<A: MpvApi> Engine for MpvEngine<A> {
     }
 
     fn set_volume(&mut self, volume: u8) -> anyhow::Result<()> {
+        self.pump_events()?;
         self.api
             .set_property("volume", &volume.to_string())
             .context("setting mpv volume")?;
@@ -174,9 +209,37 @@ struct MpvFunctions {
     set_option_string: unsafe extern "C" fn(MpvHandle, *const c_char, *const c_char) -> c_int,
     set_property_string: unsafe extern "C" fn(MpvHandle, *const c_char, *const c_char) -> c_int,
     command: unsafe extern "C" fn(MpvHandle, *mut *const c_char) -> c_int,
+    wait_event: unsafe extern "C" fn(MpvHandle, f64) -> *mut MpvEventRaw,
     error_string: unsafe extern "C" fn(c_int) -> *const c_char,
     terminate_destroy: unsafe extern "C" fn(MpvHandle),
 }
+
+/// `mpv_event` from the libmpv client API.
+#[repr(C)]
+#[allow(dead_code)] // Fields exist for the C layout; only some are read.
+struct MpvEventRaw {
+    event_id: c_int,
+    error: c_int,
+    reply_userdata: u64,
+    data: *mut c_void,
+}
+
+/// `mpv_event_end_file` from the libmpv client API.
+#[repr(C)]
+#[allow(dead_code)] // Fields exist for the C layout; only some are read.
+struct MpvEventEndFileRaw {
+    reason: c_int,
+    error: c_int,
+    playlist_entry_id: i64,
+    playlist_insert_id: i64,
+    playlist_insert_num_entries: c_int,
+}
+
+// Stable constants from client.h.
+const MPV_EVENT_NONE: c_int = 0;
+const MPV_EVENT_SHUTDOWN: c_int = 1;
+const MPV_EVENT_END_FILE: c_int = 7;
+const MPV_END_FILE_REASON_ERROR: c_int = 4;
 
 impl MpvFunctions {
     /// Resolve every entry point from `library`.
@@ -191,6 +254,7 @@ impl MpvFunctions {
             set_option_string: unsafe { *library.get("mpv_set_option_string")? },
             set_property_string: unsafe { *library.get("mpv_set_property_string")? },
             command: unsafe { *library.get("mpv_command")? },
+            wait_event: unsafe { *library.get("mpv_wait_event")? },
             error_string: unsafe { *library.get("mpv_error_string")? },
             terminate_destroy: unsafe { *library.get("mpv_terminate_destroy")? },
         })
@@ -222,12 +286,17 @@ impl LibMpv {
         if code >= 0 {
             return Ok(());
         }
-        // SAFETY: mpv_error_string returns a static string for any error code.
-        let message = unsafe { CStr::from_ptr((self.functions.error_string)(code)) };
         bail!(
             "{action} failed: {} (mpv error {code})",
-            message.to_string_lossy()
+            self.error_text(code)
         )
+    }
+
+    fn error_text(&self, code: c_int) -> String {
+        // SAFETY: mpv_error_string returns a static string for any error code.
+        unsafe { CStr::from_ptr((self.functions.error_string)(code)) }
+            .to_string_lossy()
+            .into_owned()
     }
 }
 
@@ -282,10 +351,45 @@ impl MpvApi for LibMpv {
         };
         self.check(code, &format!("setting property {name}={value}"))
     }
+
+    fn poll_event(&mut self) -> anyhow::Result<Option<MpvEvent>> {
+        // SAFETY: the handle is valid; a zero timeout only dequeues ready events.
+        let raw = unsafe { (self.functions.wait_event)(self.handle, 0.0) };
+        if raw.is_null() {
+            return Ok(None);
+        }
+        // SAFETY: mpv owns the event and keeps it valid until the next call;
+        // it is only read here.
+        let event = unsafe { &*raw };
+        match event.event_id {
+            MPV_EVENT_NONE => Ok(None),
+            MPV_EVENT_END_FILE => {
+                // SAFETY: for END_FILE, data points to an mpv_event_end_file.
+                let end_file = if event.data.is_null() {
+                    None
+                } else {
+                    Some(unsafe { &*event.data.cast::<MpvEventEndFileRaw>() })
+                };
+                let error = match end_file {
+                    Some(end_file) if end_file.error < 0 => Some(self.error_text(end_file.error)),
+                    Some(end_file) if end_file.reason == MPV_END_FILE_REASON_ERROR => {
+                        Some("mpv aborted playback with an error".to_owned())
+                    }
+                    _ => None,
+                };
+                Ok(Some(MpvEvent::EndFile { error }))
+            }
+            MPV_EVENT_SHUTDOWN => Ok(Some(MpvEvent::EndFile {
+                error: Some("mpv shut down".to_owned()),
+            })),
+            _ => Ok(Some(MpvEvent::Other)),
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
     use std::path::{Path, PathBuf};
 
     use super::*;
@@ -297,6 +401,8 @@ mod tests {
         calls: Vec<String>,
         /// Prefix of the first call that should fail, e.g. `"loadfile"`.
         fail_on: Option<&'static str>,
+        /// Events handed out by `poll_event`, oldest first.
+        events: VecDeque<MpvEvent>,
     }
 
     impl FakeMpvApi {
@@ -328,6 +434,10 @@ mod tests {
 
         fn set_property(&mut self, name: &str, value: &str) -> anyhow::Result<()> {
             self.record(format!("property {name}={value}"))
+        }
+
+        fn poll_event(&mut self) -> anyhow::Result<Option<MpvEvent>> {
+            Ok(self.events.pop_front())
         }
     }
 
@@ -374,6 +484,7 @@ mod tests {
                 "option mute=no",
                 "option volume=100",
                 "init",
+                "property pause=false",
                 "loadfile walls/a.mp4",
             ]
         );
@@ -410,10 +521,28 @@ mod tests {
 
         let calls = calls(&engine);
         assert_eq!(
-            &calls[calls.len() - 2..],
-            &["command stop", "loadfile b.mp4"]
+            &calls[calls.len() - 3..],
+            &["command stop", "property pause=false", "loadfile b.mp4"]
         );
         assert_eq!(calls.iter().filter(|call| **call == "init").count(), 1);
+    }
+
+    #[test]
+    fn loading_after_pause_clears_the_pause_property() {
+        let mut engine = engine();
+        engine.load(&wallpaper("a.mp4")).unwrap();
+        engine.pause().unwrap();
+        engine.stop().unwrap();
+
+        engine.load(&wallpaper("b.mp4")).unwrap();
+
+        let calls = calls(&engine);
+        let loaded = calls
+            .iter()
+            .position(|call| *call == "loadfile b.mp4")
+            .unwrap();
+        assert_eq!(calls[loaded - 1], "property pause=false");
+        assert_eq!(engine.state(), EngineState::Playing);
     }
 
     #[test]
@@ -494,6 +623,77 @@ mod tests {
         assert!(engine.load(&wallpaper("a.mp4")).is_err());
 
         assert_eq!(engine.state(), EngineState::Idle);
+    }
+
+    #[test]
+    fn playback_error_event_marks_the_engine_idle_and_keeps_the_error() {
+        let mut engine = engine();
+        engine.load(&wallpaper("a.mp4")).unwrap();
+        engine.api.events.push_back(MpvEvent::EndFile {
+            error: Some("loading failed".into()),
+        });
+
+        engine.set_volume(20).unwrap();
+
+        assert_eq!(engine.state(), EngineState::Idle);
+        assert_eq!(engine.last_error(), Some("loading failed"));
+    }
+
+    #[test]
+    fn pausing_after_a_playback_error_fails_clearly() {
+        let mut engine = engine();
+        engine.load(&wallpaper("a.mp4")).unwrap();
+        engine.api.events.push_back(MpvEvent::EndFile {
+            error: Some("boom".into()),
+        });
+
+        let error = engine.pause().unwrap_err();
+
+        assert!(error.to_string().contains("cannot pause"), "{error}");
+        assert_eq!(engine.state(), EngineState::Idle);
+    }
+
+    #[test]
+    fn a_successful_load_clears_the_last_error() {
+        let mut engine = engine();
+        engine.load(&wallpaper("a.mp4")).unwrap();
+        engine.api.events.push_back(MpvEvent::EndFile {
+            error: Some("loading failed".into()),
+        });
+        engine.set_volume(20).unwrap();
+
+        engine.load(&wallpaper("b.mp4")).unwrap();
+
+        assert_eq!(engine.last_error(), None);
+        assert_eq!(engine.state(), EngineState::Playing);
+    }
+
+    #[test]
+    fn every_pending_event_is_drained() {
+        let mut engine = engine();
+        engine.load(&wallpaper("a.mp4")).unwrap();
+        engine.api.events.extend([MpvEvent::Other, MpvEvent::Other]);
+
+        engine.set_volume(20).unwrap();
+
+        assert!(engine.api.events.is_empty());
+    }
+
+    #[test]
+    fn a_clean_end_file_event_keeps_the_playing_state() {
+        // Our own `stop` produces a non-error end-file event; it must not
+        // knock a newer wallpaper out of Playing.
+        let mut engine = engine();
+        engine.load(&wallpaper("a.mp4")).unwrap();
+        engine
+            .api
+            .events
+            .push_back(MpvEvent::EndFile { error: None });
+
+        engine.set_volume(20).unwrap();
+
+        assert_eq!(engine.state(), EngineState::Playing);
+        assert_eq!(engine.last_error(), None);
     }
 
     #[test]

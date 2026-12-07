@@ -3,6 +3,15 @@
 
 use std::path::Path;
 
+/// One event delivered by the libmpv event queue.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MpvEvent {
+    /// Playback of the current file ended. `error` is set when it failed.
+    EndFile { error: Option<String> },
+    /// An event the engine does not act on.
+    Other,
+}
+
 /// The subset of the libmpv client API used by [`MpvEngine`](super::mpv::MpvEngine).
 ///
 /// [`LibMpv`](super::mpv::LibMpv) is the real implementation, loaded from
@@ -22,4 +31,7 @@ pub trait MpvApi {
 
     /// Set a runtime mpv property, e.g. `pause` or `volume`.
     fn set_property(&mut self, name: &str, value: &str) -> anyhow::Result<()>;
+
+    /// Poll one pending event without blocking; `None` when the queue is empty.
+    fn poll_event(&mut self) -> anyhow::Result<Option<MpvEvent>>;
 }
