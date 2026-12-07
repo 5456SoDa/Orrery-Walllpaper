@@ -254,7 +254,7 @@ pub fn run_app_with(options: LaunchOptions) -> anyhow::Result<()> {
         desktop,
         engines,
         manual: ManualOverride::None,
-        playback: None,
+        playback: PlaybackGate::default(),
     };
     if let Err(error) = state.apply_assignments() {
         warn!("loading the configured wallpapers failed: {error:#}");
@@ -496,15 +496,60 @@ struct AppState {
     engines: EngineManager,
     /// The user's manual play/pause choice, which wins over the rules.
     manual: ManualOverride,
-    /// The last decision applied, so a tick only acts when it changes.
-    playback: Option<PlaybackState>,
+    /// The playback decision known to be in effect, so a tick only acts when
+    /// it changes.
+    playback: PlaybackGate,
+}
+
+/// Remembers the playback decision that was applied successfully, so repeated
+/// ticks do not repeat it. A decision is only recorded after the engines
+/// accepted it, and forgotten whenever the engines' state is replaced (new
+/// engines after a desktop rebuild, a freshly loaded wallpaper).
+#[derive(Debug, Default)]
+struct PlaybackGate {
+    applied: Option<PlaybackState>,
+}
+
+impl PlaybackGate {
+    /// Run `apply` for `decision` unless it is already in effect, recording it
+    /// only when `apply` succeeded so a failure is retried.
+    fn apply(
+        &mut self,
+        decision: PlaybackState,
+        apply: impl FnOnce() -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        if self.applied == Some(decision) {
+            return Ok(());
+        }
+        apply()?;
+        self.applied = Some(decision);
+        Ok(())
+    }
+
+    /// The decision last applied successfully.
+    fn applied(&self) -> Option<PlaybackState> {
+        self.applied
+    }
+
+    /// Forget the applied decision: the engines were stopped, replaced or
+    /// reloaded and no longer match it.
+    fn invalidate(&mut self) {
+        self.applied = None;
+    }
 }
 
 impl AppState {
     /// Load the configured wallpaper on every monitor.
+    ///
+    /// Loading always starts playback, so the playback decision is applied
+    /// again afterwards (a paused app must not start playing just because a
+    /// wallpaper was (re)loaded on fresh engines).
     fn apply_assignments(&mut self) -> anyhow::Result<()> {
         let assignments = assignments(&self.config, &self.library, self.desktop.monitors());
-        self.engines.apply(&assignments)
+        let result = self.engines.apply(&assignments);
+        self.playback.invalidate();
+        self.handle_tick();
+        result
     }
 
     /// Persist the configuration.
@@ -521,36 +566,36 @@ impl AppState {
     fn handle_tick(&mut self) {
         let system = read_system_state();
         let decision = rules::decide(&system, &self.config.rules, self.manual);
-        if self.playback == Some(decision) {
-            return;
-        }
-        self.playback = Some(decision);
-        let result = match decision {
-            PlaybackState::Paused => self.engines.pause_all(),
-            PlaybackState::Playing => self.engines.resume_all(),
-        };
-        if let Err(error) = result {
+        if let Err(error) = self.apply_playback(decision) {
             warn!("applying the playback rules failed: {error:#}");
         }
+    }
+
+    /// Apply `decision` unless it is already in effect. Failures are not
+    /// recorded, so the next tick retries them.
+    fn apply_playback(&mut self, decision: PlaybackState) -> anyhow::Result<()> {
+        let engines = &mut self.engines;
+        self.playback.apply(decision, || match decision {
+            PlaybackState::Paused => engines.pause_all(),
+            PlaybackState::Playing => engines.resume_all(),
+        })
     }
 
     /// Pause playback because the user asked for it.
     fn pause(&mut self) -> anyhow::Result<()> {
         self.manual = ManualOverride::ForcePause;
-        self.playback = Some(PlaybackState::Paused);
-        self.engines.pause_all()
+        self.apply_playback(PlaybackState::Paused)
     }
 
     /// Resume playback because the user asked for it.
     fn resume(&mut self) -> anyhow::Result<()> {
         self.manual = ManualOverride::ForcePlay;
-        self.playback = Some(PlaybackState::Playing);
-        self.engines.resume_all()
+        self.apply_playback(PlaybackState::Playing)
     }
 
     /// Flip between the manual pause and play overrides.
     fn toggle_pause(&mut self) -> anyhow::Result<()> {
-        if self.playback == Some(PlaybackState::Paused) {
+        if self.playback.applied() == Some(PlaybackState::Paused) {
             self.resume()
         } else {
             self.pause()
@@ -722,11 +767,14 @@ impl AppState {
         if let Err(error) = self.engines.stop_all() {
             warn!("stopping the engines before a rebuild failed: {error:#}");
         }
+        // The stopped engines no longer match the cached decision.
+        self.playback.invalidate();
         if let Err(error) = self.desktop.rebuild() {
             error!("rebuilding the desktop windows failed: {error:#}");
             return;
         }
         self.engines = create_engines(&exe_dir(), self.desktop.monitors(), &self.config);
+        // Reloading the wallpapers re-applies the current playback decision.
         if let Err(error) = self.apply_assignments() {
             warn!("reloading the wallpapers after a rebuild failed: {error:#}");
         }
@@ -925,6 +973,66 @@ mod tests {
             origin: WallpaperOrigin::Local,
             sha256: None,
         }
+    }
+
+    /// Apply `decision` through `gate`, recording what reached the engines.
+    fn apply_recording(
+        gate: &mut PlaybackGate,
+        decision: PlaybackState,
+        applied: &mut Vec<PlaybackState>,
+    ) {
+        gate.apply(decision, || {
+            applied.push(decision);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn a_rebuild_while_paused_applies_pause_again() {
+        let mut gate = PlaybackGate::default();
+        let mut applied = Vec::new();
+
+        apply_recording(&mut gate, PlaybackState::Paused, &mut applied);
+        apply_recording(&mut gate, PlaybackState::Paused, &mut applied);
+        assert_eq!(
+            applied,
+            vec![PlaybackState::Paused],
+            "an unchanged decision must not be repeated"
+        );
+
+        // The desktop was rebuilt: fresh engines start playing, so the pause
+        // decision must be applied to them again.
+        gate.invalidate();
+        apply_recording(&mut gate, PlaybackState::Paused, &mut applied);
+        assert_eq!(applied, vec![PlaybackState::Paused, PlaybackState::Paused]);
+    }
+
+    #[test]
+    fn a_failed_apply_is_retried() {
+        let mut gate = PlaybackGate::default();
+        let mut attempts = 0;
+        for _ in 0..2 {
+            let result = gate.apply(PlaybackState::Paused, || {
+                attempts += 1;
+                anyhow::bail!("engine failed");
+            });
+            assert!(result.is_err());
+        }
+
+        assert_eq!(attempts, 2, "a failed apply must not be cached");
+        assert_eq!(gate.applied(), None);
+    }
+
+    #[test]
+    fn a_decision_change_is_applied() {
+        let mut gate = PlaybackGate::default();
+        let mut applied = Vec::new();
+
+        apply_recording(&mut gate, PlaybackState::Paused, &mut applied);
+        apply_recording(&mut gate, PlaybackState::Playing, &mut applied);
+
+        assert_eq!(applied, vec![PlaybackState::Paused, PlaybackState::Playing]);
     }
 
     #[test]
