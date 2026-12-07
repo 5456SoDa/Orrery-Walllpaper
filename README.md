@@ -8,14 +8,27 @@ while keeping CPU, GPU and memory use under control.
 
 - Windows 10/11, 64-bit (x64) only for now.
 
+## Download
+
+Portable x64 builds are published on the GitHub Releases page. Download
+`orrery-<version>-windows-x64.zip`, unzip it anywhere and run `orrery.exe`.
+The archive bundles the 64-bit mpv DLL next to the executable, so no
+installation is needed.
+
+The build is not code-signed yet, so Windows SmartScreen may warn on first
+launch: choose "More info" and then "Run anyway" if you trust the download.
+
 ## Status
 
 Early development: the repository currently contains the project scaffold.
 
 ## Building
 
-Prerequisites: a Rust toolchain (stable) with the MSVC target and the Visual
-Studio C++ build tools.
+See [docs/BUILDING.md](docs/BUILDING.md) for prerequisites (Rust with the MSVC
+target, Visual Studio C++ build tools, the mpv DLL), the supported target,
+testing and packaging a release.
+
+Quick start:
 
 ```powershell
 cargo build
@@ -35,6 +48,14 @@ Release build for the supported target:
 cargo build --release --target x86_64-pc-windows-msvc
 ```
 
+Package a release zip and its checksum:
+
+```powershell
+powershell -File scripts\package.ps1 -Version 0.1.0
+```
+
 ## License
 
 Orrery is licensed under the GNU General Public License v3.0. See [LICENSE](LICENSE).
+Release archives also include third-party notices; see
+[docs/THIRD-PARTY-NOTICES.md](docs/THIRD-PARTY-NOTICES.md).
