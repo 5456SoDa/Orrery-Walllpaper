@@ -1,0 +1,180 @@
+# MVP acceptance results - 2026-12-07
+
+Recorded on **2026-12-08 00:25 local time** (2026-12-07 17:25 UTC) - the file
+keeps the plan's date; the machine runs in UTC+7. Checklist:
+[`mvp-checklist.md`](mvp-checklist.md).
+
+## Environment
+
+- Windows 11, x64 notebook, single monitor `\\.\DISPLAY1` 1920x1080 at 125% DPI
+  (1536x864 in DPI-unaware coordinates)
+- AMD Ryzen 7 170 (8 cores / 16 logical processors), PowerShell 5.1.26100,
+  Rust 1.99.1
+- `mpv-2.dll`: **missing** on this machine (`vendor\mpv\x64\mpv-2.dll` does not exist)
+- No second monitor, no Windows 10 / x86 machine, no game, no RDP session,
+  no way to unplug power from software
+- App under test: debug build `target\debug\orrery.exe` at commit `995c064`
+
+## Summary
+
+| # | Item | Status | Reason |
+|---|------|--------|--------|
+| 1 | Multi-monitor | BLOCKED | Only one monitor attached; per-monitor selection cannot be exercised |
+| 2 | Explorer restart | PASS | App rebuilt the desktop 3.09 s after Explorer was killed (limit 5 s) |
+| 3 | Monitor unplug/replug | BLOCKED | No second monitor to unplug |
+| 4 | Fullscreen game pause/resume | BLOCKED | No fullscreen game and no mpv engine to observe pause/resume |
+| 5 | Power / RDP rules | BLOCKED | Cannot unplug power or open an RDP session from this run |
+| 6 | Idle CPU while paused | PASS | 0.052% average over 30 s, below the 1% budget |
+| 7 | Thai-named path | BLOCKED | No mpv DLL (video) and no HTML engine in the MVP |
+| 8 | Missing mpv DLL | PASS | App started and warned clearly; video engines skipped |
+| 9 | 32-bit x86 VM | DEFERRED | Explicitly out of the MVP scope per the plan |
+| 10 | 100 pause/resume cycles | PASS | Working Set settles, private bytes flat; engines absent (caveat below) |
+
+## Details
+
+### 1. Multi-monitor - BLOCKED
+
+`orrery diagnose` reports `monitors: 1` (`\\.\DISPLAY1 1920x1080 (primary)`), so
+"wallpaper on every monitor" and per-monitor selection cannot be tested.
+
+What was verified on the single monitor:
+
+- `cargo test --test desktop_attach -- --ignored` passes: one wallpaper window
+  per monitor, child of the desktop host.
+- While the app ran, `OrreryWallpaper` (HWND 24054530) existed and was visible
+  under `Progman`. Z-order of `Progman`'s children (top first):
+  `SHELLDLL_DefView`, `mpv`, `WorkerW`, `OrreryWallpaper` - the wallpaper window
+  is at the bottom, so the desktop icons stay above it.
+- Note: `workerw: not found` even while the app runs on this Windows 11 build;
+  the app falls back to `Progman`.
+- No wallpaper is rendered at all on this machine because no engine can be
+  created without `mpv-2.dll`.
+
+### 2. Explorer restart - PASS
+
+With the app running (PID 34876):
+
+```powershell
+taskkill /f /im explorer.exe
+Start-Process explorer.exe
+```
+
+Second, precisely timed run: the log line
+`the desktop changed; rebuilding the wallpaper windows` was written
+**3.09 s** after the kill (first run measured ~5.0 s including Explorer's own
+startup and 200 ms polling). No rebuild error was logged, the app process
+survived and kept answering IPC (`pause`/`resume`/`quit` all worked
+afterwards). Explorer PID changed 8884 -> 7420 -> 16864.
+
+Caveat: the wallpaper itself cannot be seen coming back because no engine
+renders one; the verified part is the app-side recovery and window rebuild.
+
+### 3. Monitor unplug/replug - BLOCKED
+
+There is only one monitor; unplugging it would end the session. Needs a
+two-monitor machine.
+
+### 4. Fullscreen game - BLOCKED
+
+No fullscreen game is available, and without `mpv-2.dll` there is no playback
+to observe pausing or resuming at the same position.
+
+Observed indirectly: `orrery diagnose` reported `fullscreen: yes` while a
+fullscreen foreground app (`steamwebhelper.exe`) was active and
+`fullscreen: no` with the Orrery window in front, so fullscreen detection
+works. The pause/resume action itself is covered by unit tests
+(`rules::decide`) only.
+
+### 5. Power / RDP rules - BLOCKED
+
+`orrery diagnose` reports `power: plugged in` and `remote desktop: no`.
+Unplugging the charger or opening an RDP session is not possible from this run.
+The rule decisions are covered by unit tests.
+
+### 6. Idle CPU while paused - PASS
+
+```text
+orrery pause
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\measure-idle.ps1 -ProcessName orrery -Seconds 30
+
+Measuring 'orrery' (PID 34876) for 30 s across 16 logical processor(s)...
+  CPU time used: 0.250 s over 30.0 s wall time
+  Average CPU:   0.052 %
+  Below the 1.0% MVP idle budget. PASS.
+measure exit=0
+```
+
+The script's other paths were also exercised:
+
+- Not running: `ERROR: Process 'orrery' is not running. ...` and exit 1.
+- Busy process (`-ProcessName powershell -Seconds 3` against a spinning
+  PowerShell): `Average CPU: 6.374 %` -> `ERROR: Average CPU 6.374% is at or
+  above the 1.0% MVP idle budget. FAIL.` and exit 1.
+
+Caveat: no mpv engines are loaded on this machine, so this measures the
+app/tray/UI/IPC baseline, not a paused video wallpaper.
+
+### 7. Thai-named path - BLOCKED
+
+Video playback needs `mpv-2.dll` (missing), and HTML wallpapers need the web
+engine, which is not part of the MVP (it is in the roadmap). Nothing could be
+played from a Thai-named path.
+
+### 8. Missing mpv DLL - PASS
+
+The DLL is absent on this machine, which is exactly the delete/rename scenario.
+The app started normally and warned clearly:
+
+```text
+WARN orrery::app: running without video engines: mpv-2.dll (64-bit) not found at
+  C:\BigProject\lively wallpaper\target\debug\vendor\mpv\x64\mpv-2.dll or
+  C:\BigProject\lively wallpaper\vendor\mpv\x64\mpv-2.dll
+```
+
+`orrery diagnose` reports `mpv dll: missing: mpv-2.dll (64-bit) not found ...`.
+The app stayed usable: tray, settings window, `pause`/`resume`/`quit` all
+worked.
+
+### 9. 32-bit build on x86 VM - DEFERRED
+
+Explicitly deferred out of the MVP by the plan. This x64 machine cannot run an
+x86 VM build. Also note there is no Windows 10 machine and no second monitor
+for additional results.
+
+### 10. 100 pause/resume cycles - PASS
+
+Two batches of `orrery pause` + `orrery resume` (200 cycles total), zero CLI
+failures, app PID 34876 throughout:
+
+| Point | Working Set | Private bytes |
+|-------|-------------|---------------|
+| before | 188.7 MB | 170.2 MB |
+| 100 cycles | 195.0 MB | 171.4 MB |
+| 200 cycles | 196.4 MB | 171.5 MB |
+
+Per-batch trend: the first 100 cycles grew the Working Set by 6.3 MB (warm-up
+allocation), the second 100 by only 1.4 MB, while private bytes were flat
+(+0.1 MB in the second batch). No sustained growth.
+
+Caveat: no mpv engines are loaded on this machine, so engine-side memory is
+not exercised; this covers the app, UI and IPC paths.
+
+## Additional findings (outside the brief's checklist)
+
+**HiDPI window size - FAIL (observed defect).** On the 1920x1080 monitor at
+125% DPI the `OrreryWallpaper` window measures **1536x864** physical pixels
+(measured with a DPI-aware process; `Progman` is 1920x1080), so a wallpaper
+would cover only 64% of the screen area. Evidence that the app changes DPI
+awareness mid-process: the startup log says `monitor: \\.\DISPLAY1 1536x864`,
+while an in-process `orrery diagnose` afterwards says 1920x1080. The wallpaper
+windows are created before Slint makes the process DPI-aware (the Task 12
+"DPI ordering" minor). Reproduce: start `orrery.exe` on a scaled display and
+compare the `OrreryWallpaper` HWND rect with the monitor rect.
+
+## Commands run for the record
+
+- `cargo test` - all suites pass (105 unit tests + integration tests; 5 extra
+  full-suite runs also exited 0)
+- `cargo test --test desktop_attach -- --ignored` - pass (interactive desktop)
+- `cargo test --test tray_lifecycle -- --ignored` - pass (interactive desktop)
+- `scripts\measure-idle.ps1` - PASS / FAIL / not-running paths all exercised
