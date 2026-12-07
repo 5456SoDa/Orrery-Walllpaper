@@ -35,6 +35,8 @@ export component AppWindow inherits Window {
 
     callback apply(wallpaper-id: string, monitor: string);
     callback set-rule(rule: string, value: bool);
+    callback set-autostart(value: bool);
+    callback set-volume(value: float);
     callback toggle-pause();
     callback next();
 
@@ -270,7 +272,7 @@ export component AppWindow inherits Window {
                         text: "Start with Windows";
                         checked <=> root.autostart;
                         toggled => {
-                            root.set-rule("autostart", root.autostart);
+                            root.set-autostart(root.autostart);
                         }
                     }
 
@@ -287,6 +289,9 @@ export component AppWindow inherits Window {
                             minimum: 0;
                             maximum: 100;
                             value <=> root.volume;
+                            changed(value) => {
+                                root.set-volume(value);
+                            }
                         }
                         Text {
                             text: Math.round(root.volume) + "%";

@@ -12,6 +12,9 @@ slint::include_modules!();
 /// Title shown for a monitor that has no wallpaper assigned.
 const NO_WALLPAPER: &str = "None";
 
+/// Loudest volume the engine accepts, as a percentage.
+const MAX_VOLUME: u8 = 100;
+
 /// A wallpaper as shown in the library tab.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UiWallpaper {
@@ -43,6 +46,8 @@ pub struct UiModel {
     pub walls: Vec<UiWallpaper>,
     pub monitors: Vec<UiMonitor>,
     pub rules: UiRules,
+    pub autostart: bool,
+    pub volume: u8,
 }
 
 /// A choice the user made in the UI, sent back to the app.
@@ -56,6 +61,8 @@ pub enum UiAction {
         rule: String,
         value: bool,
     },
+    SetAutostart(bool),
+    SetVolume(u8),
     TogglePause,
     Next,
 }
@@ -90,6 +97,8 @@ pub fn model_from(config: &Config, library: &Library, monitors: &[MonitorInfo]) 
             pause_on_battery: config.rules.pause_on_battery,
             pause_on_remote_desktop: config.rules.pause_on_remote_desktop,
         },
+        autostart: config.general.autostart,
+        volume: config.general.volume,
     }
 }
 
@@ -150,6 +159,8 @@ pub fn run_ui(model: UiModel, actions: Sender<UiAction>) -> anyhow::Result<()> {
     window.set_pause_on_fullscreen(model.rules.pause_on_fullscreen);
     window.set_pause_on_battery(model.rules.pause_on_battery);
     window.set_pause_on_remote_desktop(model.rules.pause_on_remote_desktop);
+    window.set_autostart(model.autostart);
+    window.set_volume(f32::from(model.volume.min(MAX_VOLUME)));
 
     let sender = actions.clone();
     window.on_apply(move |wallpaper_id, monitor| {
@@ -165,6 +176,18 @@ pub fn run_ui(model: UiModel, actions: Sender<UiAction>) -> anyhow::Result<()> {
             rule: rule.to_string(),
             value,
         });
+    });
+
+    let sender = actions.clone();
+    window.on_set_autostart(move |value| {
+        let _ = sender.send(UiAction::SetAutostart(value));
+    });
+
+    let sender = actions.clone();
+    window.on_set_volume(move |value| {
+        let _ = sender.send(UiAction::SetVolume(
+            value.round().clamp(0.0, f32::from(MAX_VOLUME)) as u8,
+        ));
     });
 
     let sender = actions.clone();
@@ -301,6 +324,16 @@ mod tests {
                 pause_on_remote_desktop: false,
             }
         );
+    }
+
+    #[test]
+    fn general_settings_are_copied() {
+        let mut config = Config::default();
+        config.general.autostart = true;
+        config.general.volume = 42;
+        let model = model_from(&config, &Library::default(), &[]);
+        assert!(model.autostart);
+        assert_eq!(model.volume, 42);
     }
 
     #[test]
