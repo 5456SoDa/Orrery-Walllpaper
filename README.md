@@ -12,15 +12,17 @@ while keeping CPU, GPU and memory use under control.
 
 Portable x64 builds are published on the GitHub Releases page. Download
 `orrery-<version>-windows-x64.zip`, unzip it anywhere and run `orrery.exe`.
-The archive bundles the 64-bit mpv DLL next to the executable, so no
-installation is needed.
+The archive bundles the 64-bit mpv DLL at `vendor\mpv\x64\mpv-2.dll` next to
+the executable, so no installation is needed.
 
 The build is not code-signed yet, so Windows SmartScreen may warn on first
 launch: choose "More info" and then "Run anyway" if you trust the download.
 
 ## Status
 
-Early development: the repository currently contains the project scaffold.
+MVP (phase 1): video/GIF wallpapers behind the desktop icons, multi-monitor
+assignment, pause rules, tray icon, settings window and CLI.
+The web engine, the Explore catalog and the installer are later phases.
 
 ## Building
 

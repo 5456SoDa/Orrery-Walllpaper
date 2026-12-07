@@ -1,3 +1,5 @@
+#![cfg(windows)]
+
 //! Integration smoke test of `orrery diagnose`: it must print the environment
 //! report and exit successfully, with or without `mpv-2.dll` on the machine.
 

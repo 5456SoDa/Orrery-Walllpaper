@@ -45,12 +45,19 @@ const VIDEO_EXTENSIONS: &[&str] = &["mp4", "mkv", "webm", "mov", "avi", "gif"];
 
 impl Library {
     /// Load the library from `path`, falling back to an empty library when the
-    /// file is missing or cannot be parsed.
+    /// file is missing. A corrupt file is renamed to `<file>.bak` first so its
+    /// bytes are never lost.
     pub fn load_from(path: &Path) -> Library {
         let Ok(bytes) = std::fs::read(path) else {
             return Library::default();
         };
-        serde_json::from_slice(&bytes).unwrap_or_default()
+        match serde_json::from_slice(&bytes) {
+            Ok(library) => library,
+            Err(_) => {
+                crate::config::backup_corrupt_file(path);
+                Library::default()
+            }
+        }
     }
 
     /// Persist the library to `path`, replacing the file atomically.
@@ -78,10 +85,20 @@ impl Library {
     /// Add the wallpaper at `path` and return its entry id. The path is stored
     /// canonically, so adding the same wallpaper twice returns the existing id
     /// instead of creating a duplicate entry.
+    ///
+    /// Web wallpapers (a folder with `index.html`) are detected but rejected:
+    /// the web engine is not part of the MVP, so importing one would only add
+    /// a wallpaper that can never play.
     pub fn add(&mut self, path: &Path) -> anyhow::Result<String> {
         let Some(kind) = Self::detect_kind(path) else {
             anyhow::bail!("not a supported wallpaper: {}", path.display());
         };
+        if kind == WallpaperKind::Web {
+            anyhow::bail!(
+                "web wallpapers are not supported yet (the web engine is not available in this MVP): {}",
+                path.display()
+            );
+        }
         let path = path.canonicalize()?;
         if let Some(existing) = self.walls.iter().find(|wall| wall.path == path) {
             return Ok(existing.id.clone());
@@ -207,19 +224,22 @@ mod tests {
     }
 
     #[test]
-    fn add_web_folder_uses_folder_name_as_title() {
+    fn add_web_folder_is_rejected_with_an_explicit_message() {
         let dir = tempfile::tempdir().unwrap();
         let folder = dir.path().join("Aurora Sky");
         std::fs::create_dir(&folder).unwrap();
         std::fs::write(folder.join("index.html"), "<html></html>").unwrap();
         let mut lib = Library::default();
-        let id = lib.add(&folder).unwrap();
-        let entry = lib.get(&id).unwrap();
-        assert_eq!(entry.kind, WallpaperKind::Web);
-        assert_eq!(entry.title, "Aurora Sky");
-        assert_eq!(entry.origin, WallpaperOrigin::Local);
-        assert_eq!(entry.thumbnail, None);
-        assert_eq!(entry.sha256, None);
+
+        let error = lib.add(&folder).unwrap_err();
+
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("web wallpapers are not supported yet"),
+            "{message}"
+        );
+        assert!(message.contains("web engine"), "{message}");
+        assert!(lib.walls.is_empty());
     }
 
     #[test]
@@ -227,13 +247,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let video = dir.path().join("sunset.mp4");
         std::fs::write(&video, b"x").unwrap();
-        let web = dir.path().join("Aurora");
-        std::fs::create_dir(&web).unwrap();
-        std::fs::write(web.join("index.html"), "<html></html>").unwrap();
 
         let mut lib = Library::default();
         lib.add(&video).unwrap();
-        lib.add(&web).unwrap();
         let path = dir.path().join("library.json");
         lib.save_to(&path).unwrap();
 
@@ -267,11 +283,15 @@ mod tests {
     }
 
     #[test]
-    fn corrupt_library_returns_default() {
+    fn corrupt_library_is_backed_up_and_default_returned() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("library.json");
         std::fs::write(&path, "{ not json").unwrap();
         assert_eq!(Library::load_from(&path), Library::default());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("library.json.bak")).unwrap(),
+            "{ not json"
+        );
     }
 
     #[test]

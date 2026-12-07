@@ -12,13 +12,26 @@ pub struct Config {
     pub rules: RulesConfig,
 }
 
-#[derive(Debug, Serialize, Deserialize, Default, PartialEq)]
+#[derive(Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct GeneralConfig {
     pub autostart: bool,
     pub volume: u8,
     pub mute: bool,
     pub fps_cap: u32,
+}
+
+impl Default for GeneralConfig {
+    /// Wallpapers start muted at a moderate volume: a live wallpaper should
+    /// never surprise the user with sound, and unmuting should not blast it.
+    fn default() -> Self {
+        Self {
+            autostart: false,
+            volume: 50,
+            mute: true,
+            fps_cap: 0,
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, Default, PartialEq)]
@@ -100,7 +113,7 @@ fn sibling_path(path: &Path, suffix: &str) -> PathBuf {
 
 /// Move an unparseable config aside to `<file>.bak`, replacing an older backup.
 /// If the rename fails the original file stays in place, so no bytes are lost.
-fn backup_corrupt_file(path: &Path) {
+pub(crate) fn backup_corrupt_file(path: &Path) {
     let backup = sibling_path(path, ".bak");
     if backup.exists() {
         let _ = std::fs::remove_file(&backup);
@@ -126,6 +139,13 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn general_defaults_are_muted_at_a_moderate_volume() {
+        let general = GeneralConfig::default();
+        assert!(general.mute);
+        assert_eq!(general.volume, 50);
+    }
 
     #[test]
     fn missing_file_returns_default() {
