@@ -236,10 +236,21 @@ fn module_instance() -> anyhow::Result<HINSTANCE> {
 }
 
 /// A monitor that should get a wallpaper window.
-struct MonitorTarget {
-    device: String,
-    rect: Rect,
-    primary: bool,
+#[derive(Clone, Debug, PartialEq)]
+pub struct MonitorTarget {
+    pub device: String,
+    pub rect: Rect,
+    pub primary: bool,
+}
+
+/// Every monitor currently attached, without creating any windows.
+pub fn attached_monitors() -> Vec<MonitorTarget> {
+    enumerate_monitors()
+}
+
+/// Whether the `WorkerW` window behind the desktop icons exists.
+pub fn workerw_found() -> bool {
+    workerw_behind_icons().is_some()
 }
 
 /// Create one wallpaper window per monitor, as children of `parent`.

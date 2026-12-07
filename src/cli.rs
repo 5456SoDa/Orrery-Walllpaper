@@ -5,10 +5,20 @@ use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
 
+/// A parsed command line: an optional command plus the GUI startup flags.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Invocation {
+    /// The command to run, or `None` to open the GUI.
+    pub command: Option<Cli>,
+    /// Start hidden in the tray instead of showing the settings window.
+    /// Autostart writes this flag into the Run command.
+    pub minimized: bool,
+}
+
 /// A command given on the command line.
 ///
 /// Running `orrery` without a command opens the GUI instead, which
-/// [`Cli::parse_from`] reports as `None`.
+/// [`Cli::parse_from`] reports as `None` in [`Invocation::command`].
 #[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
 pub enum Cli {
     /// Pause wallpaper playback on every monitor.
@@ -34,19 +44,23 @@ pub enum Cli {
 }
 
 impl Cli {
-    /// Parse the process arguments. `None` means no command was given, so the
-    /// caller should open the GUI.
-    pub fn parse() -> Option<Self> {
+    /// Parse the process arguments.
+    pub fn parse() -> Invocation {
         Self::parse_from(std::env::args_os())
     }
 
-    /// Parse arguments from `itr`. `None` means no command was given.
-    pub fn parse_from<I, T>(itr: I) -> Option<Self>
+    /// Parse arguments from `itr`. An empty command line is valid and means
+    /// "open the GUI".
+    pub fn parse_from<I, T>(itr: I) -> Invocation
     where
         I: IntoIterator<Item = T>,
         T: Into<OsString> + Clone,
     {
-        Args::parse_from(itr).command
+        let args = Args::parse_from(itr);
+        Invocation {
+            command: args.command,
+            minimized: args.minimized,
+        }
     }
 }
 
@@ -59,6 +73,9 @@ impl Cli {
     about = "A live wallpaper engine for Windows"
 )]
 struct Args {
+    /// Start hidden in the tray instead of showing the settings window.
+    #[arg(long)]
+    minimized: bool,
     #[command(subcommand)]
     command: Option<Cli>,
 }
@@ -67,13 +84,13 @@ struct Args {
 mod tests {
     use super::*;
 
-    fn parse(args: &[&str]) -> Option<Cli> {
+    fn parse(args: &[&str]) -> Invocation {
         Cli::parse_from(args.iter().copied())
     }
 
     #[test]
     fn pause_parses_to_pause_command() {
-        assert_eq!(parse(&["orrery", "pause"]), Some(Cli::Pause));
+        assert_eq!(parse(&["orrery", "pause"]).command, Some(Cli::Pause));
     }
 
     #[test]
@@ -85,7 +102,8 @@ mod tests {
                 r"C:\a b\video.mp4",
                 "--monitor",
                 r"\\.\DISPLAY2",
-            ]),
+            ])
+            .command,
             Some(Cli::Set {
                 path: PathBuf::from(r"C:\a b\video.mp4"),
                 monitor: Some(r"\\.\DISPLAY2".to_owned()),
@@ -96,7 +114,7 @@ mod tests {
     #[test]
     fn set_parses_without_monitor() {
         assert_eq!(
-            parse(&["orrery", "set", "video.mp4"]),
+            parse(&["orrery", "set", "video.mp4"]).command,
             Some(Cli::Set {
                 path: PathBuf::from("video.mp4"),
                 monitor: None,
@@ -106,6 +124,22 @@ mod tests {
 
     #[test]
     fn no_arguments_is_gui_mode() {
-        assert_eq!(parse(&["orrery"]), None);
+        let invocation = parse(&["orrery"]);
+        assert_eq!(invocation.command, None);
+        assert!(!invocation.minimized);
+    }
+
+    #[test]
+    fn minimized_flag_is_parsed() {
+        let invocation = parse(&["orrery", "--minimized"]);
+        assert_eq!(invocation.command, None);
+        assert!(invocation.minimized);
+    }
+
+    #[test]
+    fn minimized_flag_works_before_a_command() {
+        let invocation = parse(&["orrery", "--minimized", "pause"]);
+        assert_eq!(invocation.command, Some(Cli::Pause));
+        assert!(invocation.minimized);
     }
 }

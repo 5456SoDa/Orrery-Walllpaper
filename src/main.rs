@@ -11,17 +11,19 @@ use orrery::ipc::{self, Request, Response};
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn main() -> anyhow::Result<()> {
-    let Some(command) = Cli::parse() else {
-        // No command: open the GUI.
-        return orrery::run();
+    let invocation = Cli::parse();
+    let Some(command) = invocation.command else {
+        // No command: open the GUI, hidden in the tray when autostart asks.
+        return orrery::run(invocation.minimized);
     };
 
     let request = match command {
+        // Diagnostics never start the app just to answer: see `diagnose`.
+        Cli::Diagnose => return diagnose(),
         Cli::Pause => Request::Pause,
         Cli::Resume => Request::Resume,
         Cli::Next => Request::Next,
         Cli::List => Request::List,
-        Cli::Diagnose => Request::Diagnose,
         Cli::Quit => Request::Quit,
         Cli::Set { path, monitor } => Request::Set { path, monitor },
     };
@@ -34,6 +36,28 @@ fn main() -> anyhow::Result<()> {
         }
         Response::Error(error) => anyhow::bail!(error),
     }
+}
+
+/// Print diagnostics: from the running instance when there is one, otherwise
+/// straight from this machine. Never starts the app.
+#[cfg(windows)]
+fn diagnose() -> anyhow::Result<()> {
+    match ipc::send_request(&Request::Diagnose) {
+        Ok(Response::Data(text)) => println!("{text}"),
+        Ok(Response::Ok) => {}
+        Ok(Response::Error(error)) => anyhow::bail!(error),
+        // No instance is running: the local environment is all there is.
+        Err(_) => println!(
+            "{}",
+            orrery::app::format_diagnostics(&orrery::app::collect_diagnostics())
+        ),
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn diagnose() -> anyhow::Result<()> {
+    anyhow::bail!("diagnostics are only available on Windows")
 }
 
 /// Send `request`, starting the app first when no instance is running.
@@ -54,10 +78,11 @@ fn send_with_autostart(request: &Request) -> anyhow::Result<Response> {
     }
 }
 
-/// Whether a failed request should start the app. `quit` is excluded: with no
-/// instance running there is nothing to quit, so it just reports the failure.
+/// Whether a failed request should start the app. `quit` is excluded because
+/// with no instance running there is nothing to quit, and `diagnose` is
+/// answered locally instead of starting a whole app.
 fn should_autostart(request: &Request) -> bool {
-    !matches!(request, Request::Quit)
+    !matches!(request, Request::Quit | Request::Diagnose)
 }
 
 /// Start this executable in GUI mode, without a command line.
@@ -80,13 +105,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_command_except_quit_starts_the_app() {
+    fn commands_that_need_the_app_start_it() {
         for request in [
             Request::Pause,
             Request::Resume,
             Request::Next,
             Request::List,
-            Request::Diagnose,
             Request::Set {
                 path: "video.mp4".into(),
                 monitor: None,
@@ -98,6 +122,7 @@ mod tests {
             );
         }
         assert!(!should_autostart(&Request::Quit));
+        assert!(!should_autostart(&Request::Diagnose));
     }
 
     #[test]

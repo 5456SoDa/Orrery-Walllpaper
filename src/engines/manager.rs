@@ -108,6 +108,17 @@ impl EngineManager {
         self.current.clear();
         aggregate(errors)
     }
+
+    /// Set the volume of every engine.
+    pub fn set_volume_all(&mut self, volume: u8) -> anyhow::Result<()> {
+        let mut errors = Vec::new();
+        for (monitor, engine) in &mut self.engines {
+            if let Err(error) = engine.set_volume(volume) {
+                errors.push(error.context(format!("setting the volume on monitor {monitor}")));
+            }
+        }
+        aggregate(errors)
+    }
 }
 
 /// Combine per-monitor errors into one result, keeping the full text of each.
@@ -335,6 +346,16 @@ mod tests {
                 "load:a".to_string()
             ]
         );
+    }
+
+    #[test]
+    fn set_volume_all_reaches_every_engine() {
+        let (mut manager, left, right) = two_monitor_manager();
+
+        manager.set_volume_all(40).unwrap();
+
+        assert_eq!(left.calls(), vec!["volume:40".to_string()]);
+        assert_eq!(right.calls(), vec!["volume:40".to_string()]);
     }
 
     #[test]

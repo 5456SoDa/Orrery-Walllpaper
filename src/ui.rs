@@ -2,6 +2,9 @@
 //! and forwards the user's choices back to the app as [`UiAction`] values.
 
 use std::sync::mpsc::Sender;
+use std::time::Duration;
+
+use slint::ComponentHandle;
 
 use crate::config::Config;
 use crate::library::{Library, WallpaperKind};
@@ -14,6 +17,9 @@ const NO_WALLPAPER: &str = "None";
 
 /// Loudest volume the engine accepts, as a percentage.
 const MAX_VOLUME: u8 = 100;
+
+/// How often the app gets to handle its events while the UI event loop runs.
+const PUMP_INTERVAL: Duration = Duration::from_millis(50);
 
 /// A wallpaper as shown in the library tab.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,6 +71,33 @@ pub enum UiAction {
     SetVolume(u8),
     TogglePause,
     Next,
+}
+
+/// Controls the settings window from the app while the UI event loop runs.
+#[derive(Clone)]
+pub struct UiController {
+    window: slint::Weak<AppWindow>,
+}
+
+impl UiController {
+    /// Show the settings window, e.g. from the tray menu.
+    pub fn show(&self) {
+        if let Some(window) = self.window.upgrade() {
+            let _ = window.show();
+        }
+    }
+
+    /// Update the window's contents from `model`.
+    pub fn refresh(&self, model: &UiModel) {
+        if let Some(window) = self.window.upgrade() {
+            set_model(&window, model);
+        }
+    }
+
+    /// Stop the event loop; `run_ui` returns afterwards.
+    pub fn quit(&self) {
+        let _ = slint::quit_event_loop();
+    }
 }
 
 /// Build the UI view model from the current app state.
@@ -123,44 +156,18 @@ fn monitor_wallpaper_title(config: &Config, library: &Library, device: &str) -> 
 
 /// Show the settings window and forward its callbacks to `actions`.
 ///
-/// Runs the Slint event loop, so this blocks until the window is closed; the
-/// callbacks themselves never block, they only send into `actions`.
-pub fn run_ui(model: UiModel, actions: Sender<UiAction>) -> anyhow::Result<()> {
+/// Runs the Slint event loop, so this blocks until [`UiController::quit`] is
+/// called; `pump` is invoked every [`PUMP_INTERVAL`] on this thread so the app
+/// can handle its own events while the loop runs. When `minimized` is set the
+/// window stays hidden until [`UiController::show`].
+pub fn run_ui(
+    model: UiModel,
+    actions: Sender<UiAction>,
+    minimized: bool,
+    pump: impl FnMut(&UiController) + 'static,
+) -> anyhow::Result<()> {
     let window = AppWindow::new()?;
-
-    let walls: Vec<WallpaperView> = model
-        .walls
-        .iter()
-        .map(|wall| WallpaperView {
-            id: wall.id.as_str().into(),
-            title: wall.title.as_str().into(),
-            kind_label: wall.kind_label.as_str().into(),
-            thumbnail: load_thumbnail(&wall.thumbnail_path),
-        })
-        .collect();
-    let wall_titles: Vec<slint::SharedString> = model
-        .walls
-        .iter()
-        .map(|wall| wall.title.as_str().into())
-        .collect();
-    let monitors: Vec<MonitorView> = model
-        .monitors
-        .iter()
-        .map(|monitor| MonitorView {
-            device: monitor.device.as_str().into(),
-            primary: monitor.primary,
-            wallpaper_title: monitor.wallpaper_title.as_str().into(),
-        })
-        .collect();
-
-    window.set_walls(slint::ModelRc::new(slint::VecModel::from(walls)));
-    window.set_wall_titles(slint::ModelRc::new(slint::VecModel::from(wall_titles)));
-    window.set_monitors(slint::ModelRc::new(slint::VecModel::from(monitors)));
-    window.set_pause_on_fullscreen(model.rules.pause_on_fullscreen);
-    window.set_pause_on_battery(model.rules.pause_on_battery);
-    window.set_pause_on_remote_desktop(model.rules.pause_on_remote_desktop);
-    window.set_autostart(model.autostart);
-    window.set_volume(f32::from(model.volume.min(MAX_VOLUME)));
+    set_model(&window, &model);
 
     let sender = actions.clone();
     window.on_apply(move |wallpaper_id, monitor| {
@@ -200,8 +207,63 @@ pub fn run_ui(model: UiModel, actions: Sender<UiAction>) -> anyhow::Result<()> {
         let _ = sender.send(UiAction::Next);
     });
 
-    window.run()?;
+    let controller = UiController {
+        window: window.as_weak(),
+    };
+    let timer = slint::Timer::default();
+    let mut pump = pump;
+    {
+        let controller = controller.clone();
+        timer.start(slint::TimerMode::Repeated, PUMP_INTERVAL, move || {
+            pump(&controller);
+        });
+    }
+
+    if !minimized {
+        window
+            .show()
+            .map_err(|error| anyhow::anyhow!("showing the settings window failed: {error}"))?;
+    }
+    slint::run_event_loop()
+        .map_err(|error| anyhow::anyhow!("the UI event loop failed: {error}"))?;
     Ok(())
+}
+
+/// Fill the window's properties from `model`.
+fn set_model(window: &AppWindow, model: &UiModel) {
+    let walls: Vec<WallpaperView> = model
+        .walls
+        .iter()
+        .map(|wall| WallpaperView {
+            id: wall.id.as_str().into(),
+            title: wall.title.as_str().into(),
+            kind_label: wall.kind_label.as_str().into(),
+            thumbnail: load_thumbnail(&wall.thumbnail_path),
+        })
+        .collect();
+    let wall_titles: Vec<slint::SharedString> = model
+        .walls
+        .iter()
+        .map(|wall| wall.title.as_str().into())
+        .collect();
+    let monitors: Vec<MonitorView> = model
+        .monitors
+        .iter()
+        .map(|monitor| MonitorView {
+            device: monitor.device.as_str().into(),
+            primary: monitor.primary,
+            wallpaper_title: monitor.wallpaper_title.as_str().into(),
+        })
+        .collect();
+
+    window.set_walls(slint::ModelRc::new(slint::VecModel::from(walls)));
+    window.set_wall_titles(slint::ModelRc::new(slint::VecModel::from(wall_titles)));
+    window.set_monitors(slint::ModelRc::new(slint::VecModel::from(monitors)));
+    window.set_pause_on_fullscreen(model.rules.pause_on_fullscreen);
+    window.set_pause_on_battery(model.rules.pause_on_battery);
+    window.set_pause_on_remote_desktop(model.rules.pause_on_remote_desktop);
+    window.set_autostart(model.autostart);
+    window.set_volume(f32::from(model.volume.min(MAX_VOLUME)));
 }
 
 /// Load a wallpaper thumbnail for the library grid; a missing or unreadable
