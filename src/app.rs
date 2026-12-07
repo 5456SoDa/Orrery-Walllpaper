@@ -51,7 +51,8 @@ pub struct Diagnostics {
     pub arch: String,
     /// One description per attached monitor.
     pub monitors: Vec<String>,
-    /// Whether the `WorkerW` window behind the desktop icons exists.
+    /// Whether the `WorkerW` window behind the desktop icons exists. When it
+    /// does not (common on Windows 11), `Progman` hosts the wallpaper.
     pub workerw_found: bool,
     /// Path of `mpv-2.dll`, or a readable message when it is missing.
     pub mpv_dll: String,
@@ -76,7 +77,7 @@ pub fn format_diagnostics(d: &Diagnostics) -> String {
         if d.workerw_found {
             "found"
         } else {
-            "not found"
+            "not found (Progman hosts the wallpaper)"
         }
     ));
     lines.push(format!("mpv dll: {}", d.mpv_dll));
@@ -183,6 +184,9 @@ pub enum AppEvent {
     },
     /// The user changed something in the settings window.
     Ui(UiAction),
+    /// The shell asked for a rebuild: a display change or Explorer restart.
+    /// Carries the window message and the registered `TaskbarCreated` id.
+    DesktopChanged { msg: u32, taskbar_created: u32 },
     /// One second elapsed: re-evaluate the playback rules.
     Tick,
 }
@@ -207,25 +211,29 @@ pub fn run_app() -> anyhow::Result<()> {
 /// created here because it must live on the thread whose message loop receives
 /// shell broadcasts such as `TaskbarCreated`.
 pub fn run_app_with(options: LaunchOptions) -> anyhow::Result<()> {
-    let _log_guard = crate::logging::init()?;
-    info!("Orrery starting (minimized: {})", options.minimized);
-
     let _instance =
         match ipc::acquire_single_instance().context("acquiring the single-instance guard")? {
             Some(guard) => guard,
             None => {
                 // Another instance owns the desktop and the pipe: ask it for
-                // diagnostics and leave.
-                info!("another Orrery instance is running; asking it for diagnostics");
+                // diagnostics and leave. This runs before logging is set up so
+                // two instances never write the same log file.
                 match ipc::send_request(&Request::Diagnose) {
                     Ok(Response::Data(text)) => println!("{text}"),
                     Ok(Response::Ok) => {}
-                    Ok(Response::Error(error)) => warn!("the running instance reported: {error}"),
-                    Err(error) => warn!("could not reach the running instance: {error:#}"),
+                    Ok(Response::Error(error)) => {
+                        eprintln!("the running instance reported: {error}");
+                    }
+                    Err(error) => {
+                        eprintln!("could not reach the running instance: {error:#}");
+                    }
                 }
                 return Ok(());
             }
         };
+
+    let _log_guard = crate::logging::init()?;
+    info!("Orrery starting (minimized: {})", options.minimized);
 
     let config_path = Config::path();
     let library_path = data_dir().join("library.json");
@@ -278,7 +286,7 @@ pub fn run_app_with(options: LaunchOptions) -> anyhow::Result<()> {
     spawn_rules_poll(event_sender.clone())?;
 
     let state = Rc::new(RefCell::new(state));
-    let message_window = create_message_window(Rc::clone(&state))?;
+    let message_window = create_message_window(event_sender.clone())?;
 
     let model = {
         let state = state.borrow();
@@ -408,14 +416,16 @@ thread_local! {
 }
 
 /// What the message window procedure needs: the shell message to react to and
-/// the app state to rebuild.
+/// the app event queue to hand the rebuild to.
 struct DesktopContext {
     taskbar_created: u32,
-    state: Rc<RefCell<AppState>>,
+    sender: Sender<AppEvent>,
 }
 
 /// Window procedure of the hidden window: shell broadcasts (Explorer restart
-/// via `TaskbarCreated`, display changes) rebuild the wallpaper windows.
+/// via `TaskbarCreated`, display changes) are forwarded to the app event
+/// queue. The rebuild itself runs in the event pump on the main loop, never
+/// here: the procedure must stay fast and cannot safely borrow the app state.
 unsafe extern "system" fn message_window_proc(
     hwnd: HWND,
     msg: u32,
@@ -425,10 +435,14 @@ unsafe extern "system" fn message_window_proc(
     DESKTOP_CONTEXT.with(|context| {
         if let Some(context) = context.borrow().as_ref() {
             let taskbar_restarted = context.taskbar_created != 0 && msg == context.taskbar_created;
-            if (msg == WM_DISPLAYCHANGE || taskbar_restarted)
-                && let Ok(mut state) = context.state.try_borrow_mut()
-            {
-                state.rebuild_desktop();
+            if msg == WM_DISPLAYCHANGE || taskbar_restarted {
+                let event = AppEvent::DesktopChanged {
+                    msg,
+                    taskbar_created: context.taskbar_created,
+                };
+                if context.sender.send(event).is_err() {
+                    warn!("dropping a desktop change: the app event queue is gone");
+                }
             }
         }
     });
@@ -437,7 +451,7 @@ unsafe extern "system" fn message_window_proc(
 
 /// Create a hidden top-level window that receives shell broadcasts. Top-level
 /// windows receive `TaskbarCreated`; message-only windows do not.
-fn create_message_window(state: Rc<RefCell<AppState>>) -> anyhow::Result<HWND> {
+fn create_message_window(sender: Sender<AppEvent>) -> anyhow::Result<HWND> {
     let instance = unsafe { GetModuleHandleW(PCWSTR::null()) }
         .context("reading this module's instance handle")?;
     let class = WNDCLASSW {
@@ -475,7 +489,7 @@ fn create_message_window(state: Rc<RefCell<AppState>>) -> anyhow::Result<HWND> {
     DESKTOP_CONTEXT.with(|context| {
         *context.borrow_mut() = Some(DesktopContext {
             taskbar_created,
-            state,
+            sender,
         });
     });
     Ok(hwnd)
@@ -602,6 +616,20 @@ impl AppState {
         }
     }
 
+    /// Drop the manual override so the playback rules decide again.
+    fn auto(&mut self) -> anyhow::Result<()> {
+        self.manual = ManualOverride::None;
+        self.handle_tick();
+        Ok(())
+    }
+
+    /// Apply a wallpaper change and return playback to the rules: a manual
+    /// pause or resume was about the previous wallpaper, not this one.
+    fn apply_wallpaper_change(&mut self) -> anyhow::Result<()> {
+        self.manual = ManualOverride::None;
+        self.apply_assignments()
+    }
+
     /// Switch every bound monitor to the wallpaper after its current one.
     fn next_wallpaper(&mut self) -> anyhow::Result<()> {
         anyhow::ensure!(!self.library.walls.is_empty(), "the library is empty");
@@ -623,31 +651,32 @@ impl AppState {
         }
         anyhow::ensure!(changed, "no monitor has a wallpaper to advance from");
         self.save_config()?;
-        self.apply_assignments()
+        self.apply_wallpaper_change()
     }
 
     /// Add `path` to the library and show it on one monitor or all of them.
     fn set_wallpaper(&mut self, path: &Path, monitor: Option<&str>) -> anyhow::Result<()> {
         let id = self.library.add(path)?;
         self.save_library()?;
-        for device in self.target_devices(monitor) {
+        for device in self.target_devices(monitor)? {
             self.config.monitors.entry(device).or_default().wallpaper_id = Some(id.clone());
         }
         self.save_config()?;
-        self.apply_assignments()
+        self.apply_wallpaper_change()
     }
 
     /// The monitors a command applies to: one named monitor, or every monitor.
-    fn target_devices(&self, monitor: Option<&str>) -> Vec<String> {
-        match monitor {
-            Some(device) => vec![device.to_owned()],
-            None => self
-                .desktop
-                .monitors()
-                .iter()
-                .map(|monitor| monitor.device.clone())
-                .collect(),
-        }
+    ///
+    /// A named monitor must be attached; the attached device spelling is
+    /// returned so misspelled or stale names never enter the config.
+    fn target_devices(&self, monitor: Option<&str>) -> anyhow::Result<Vec<String>> {
+        let attached: Vec<&str> = self
+            .desktop
+            .monitors()
+            .iter()
+            .map(|monitor| monitor.device.as_str())
+            .collect();
+        resolve_devices(&attached, monitor)
     }
 
     /// The library as a readable list for the `list` command.
@@ -688,6 +717,7 @@ impl AppState {
         let result = match action {
             TrayAction::Pause => self.pause(),
             TrayAction::Resume => self.resume(),
+            TrayAction::Auto => self.auto(),
             TrayAction::Next => self.next_wallpaper(),
             // Handled by the event pump, which owns the settings window.
             TrayAction::OpenSettings => Ok(()),
@@ -723,16 +753,20 @@ impl AppState {
         wallpaper_id: &str,
         monitor: Option<&str>,
     ) -> anyhow::Result<()> {
+        let wallpaper = self
+            .library
+            .get(wallpaper_id)
+            .ok_or_else(|| anyhow!("unknown wallpaper {wallpaper_id}"))?;
         anyhow::ensure!(
-            self.library.get(wallpaper_id).is_some(),
-            "unknown wallpaper {wallpaper_id}"
+            wallpaper.kind == crate::library::WallpaperKind::Video,
+            "web wallpapers are not supported yet (the web engine is not available in this MVP)"
         );
-        for device in self.target_devices(monitor) {
+        for device in self.target_devices(monitor)? {
             self.config.monitors.entry(device).or_default().wallpaper_id =
                 Some(wallpaper_id.to_owned());
         }
         self.save_config()?;
-        self.apply_assignments()
+        self.apply_wallpaper_change()
     }
 
     /// Update one pause rule. It takes effect on the next tick.
@@ -760,16 +794,20 @@ impl AppState {
         self.engines.set_volume_all(volume)
     }
 
-    /// Rebuild the desktop windows after Explorer restarted or a display
-    /// changed, then recreate the engines on the new windows.
-    fn rebuild_desktop(&mut self) {
+    /// React to a shell broadcast forwarded by the message window: when it
+    /// asks for a rebuild (Explorer restarted, display changed), stop the
+    /// engines, rebuild the desktop windows and recreate the engines on them.
+    fn handle_desktop_message(&mut self, msg: u32, taskbar_created: u32) {
+        if !desktop::is_desktop_change(msg, taskbar_created) {
+            return;
+        }
         info!("the desktop changed; rebuilding the wallpaper windows");
         if let Err(error) = self.engines.stop_all() {
             warn!("stopping the engines before a rebuild failed: {error:#}");
         }
         // The stopped engines no longer match the cached decision.
         self.playback.invalidate();
-        if let Err(error) = self.desktop.rebuild() {
+        if let Err(error) = self.desktop.handle_message(msg, taskbar_created) {
             error!("rebuilding the desktop windows failed: {error:#}");
             return;
         }
@@ -801,12 +839,44 @@ fn assignments(
                 .wallpaper_id
                 .as_deref()?;
             let wallpaper = library.get(id)?;
+            // The MVP has no web engine: an older library may still hold web
+            // entries, but they can never play.
+            if wallpaper.kind != crate::library::WallpaperKind::Video {
+                return None;
+            }
             Some(crate::engines::Assignment {
                 monitor: monitor.device.clone(),
                 wallpaper: wallpaper.clone(),
             })
         })
         .collect()
+}
+
+/// Resolve a monitor selection against the attached devices.
+///
+/// `None` means every attached monitor. A named monitor must be attached
+/// (matched case-insensitively) and is returned with the attached spelling,
+/// so a typo or a stale name can never end up in the config.
+fn resolve_devices(attached: &[&str], monitor: Option<&str>) -> anyhow::Result<Vec<String>> {
+    match monitor {
+        Some(requested) => {
+            let device = attached
+                .iter()
+                .find(|device| device.eq_ignore_ascii_case(requested))
+                .ok_or_else(|| {
+                    anyhow!(
+                        "unknown monitor {requested} (attached: {})",
+                        if attached.is_empty() {
+                            "none".to_owned()
+                        } else {
+                            attached.join(", ")
+                        }
+                    )
+                })?;
+            Ok(vec![(*device).to_owned()])
+        }
+        None => Ok(attached.iter().map(|device| (*device).to_owned()).collect()),
+    }
 }
 
 /// Turn a result into the IPC response for it.
@@ -834,6 +904,18 @@ fn pump_events(
                     quit(state, controller);
                     break;
                 }
+                // Tray actions change config and playback: keep the settings
+                // window in sync when it is open.
+                refresh_ui(state, controller);
+            }
+            AppEvent::DesktopChanged {
+                msg,
+                taskbar_created,
+            } => {
+                state
+                    .borrow_mut()
+                    .handle_desktop_message(msg, taskbar_created);
+                refresh_ui(state, controller);
             }
             AppEvent::Ipc { request, respond } => {
                 let (answer, quit_requested) = state.borrow_mut().handle_request(request);
@@ -1060,5 +1142,105 @@ mod tests {
         assert_eq!(assignments.len(), 1);
         assert_eq!(assignments[0].monitor, "\\\\.\\DISPLAY1");
         assert_eq!(assignments[0].wallpaper.id, "a");
+    }
+
+    #[test]
+    fn assignments_skip_web_wallpapers() {
+        let mut config = Config::default();
+        config.monitors.insert(
+            "\\\\.\\DISPLAY1".into(),
+            MonitorConfig {
+                wallpaper_id: Some("web".into()),
+            },
+        );
+        let mut web = wallpaper("web");
+        web.kind = WallpaperKind::Web;
+        let library = Library { walls: vec![web] };
+        let monitors = [monitor("\\\\.\\DISPLAY1")];
+
+        assert!(assignments(&config, &library, &monitors).is_empty());
+    }
+
+    #[test]
+    fn a_named_monitor_resolves_to_its_attached_spelling() {
+        let attached = ["\\\\.\\DISPLAY1", "\\\\.\\DISPLAY2"];
+
+        assert_eq!(
+            resolve_devices(&attached, Some("\\\\.\\display2")).unwrap(),
+            vec!["\\\\.\\DISPLAY2"]
+        );
+    }
+
+    #[test]
+    fn an_unknown_monitor_is_rejected() {
+        let attached = ["\\\\.\\DISPLAY1"];
+
+        let error = resolve_devices(&attached, Some("\\\\.\\DISPLAY9")).unwrap_err();
+
+        let message = format!("{error:#}");
+        assert!(message.contains("DISPLAY9"), "{message}");
+        assert!(message.contains("DISPLAY1"), "{message}");
+    }
+
+    #[test]
+    fn no_monitor_selection_targets_every_attached_monitor() {
+        let attached = ["\\\\.\\DISPLAY1", "\\\\.\\DISPLAY2"];
+
+        assert_eq!(
+            resolve_devices(&attached, None).unwrap(),
+            vec!["\\\\.\\DISPLAY1", "\\\\.\\DISPLAY2"]
+        );
+    }
+
+    fn app_state(dir: &Path) -> AppState {
+        AppState {
+            config: Config::default(),
+            library: Library::default(),
+            config_path: dir.join("config.json"),
+            library_path: dir.join("library.json"),
+            desktop: DesktopHost::for_test(vec![monitor("\\\\.\\DISPLAY1")]),
+            engines: EngineManager::new(BTreeMap::new()),
+            manual: ManualOverride::None,
+            playback: PlaybackGate::default(),
+        }
+    }
+
+    #[test]
+    fn binding_a_web_wallpaper_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = app_state(dir.path());
+        let mut web = wallpaper("web");
+        web.kind = WallpaperKind::Web;
+        state.library.walls.push(web);
+
+        let error = state.apply_ui_wallpaper("web", None).unwrap_err();
+
+        assert!(format!("{error:#}").contains("web engine"), "{error:#}");
+    }
+
+    #[test]
+    fn auto_clears_the_manual_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = app_state(dir.path());
+        state.pause().unwrap();
+        assert_eq!(state.manual, ManualOverride::ForcePause);
+
+        state.auto().unwrap();
+
+        assert_eq!(state.manual, ManualOverride::None);
+    }
+
+    #[test]
+    fn changing_the_wallpaper_clears_the_manual_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = app_state(dir.path());
+        state.library.walls.push(wallpaper("a"));
+        state.manual = ManualOverride::ForcePause;
+
+        // No engine exists for the monitor, so loading fails - the override is
+        // still dropped because it was about the previous wallpaper.
+        let _ = state.apply_ui_wallpaper("a", None);
+
+        assert_eq!(state.manual, ManualOverride::None);
     }
 }

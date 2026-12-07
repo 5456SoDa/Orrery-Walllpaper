@@ -82,6 +82,13 @@ pub struct DesktopHost {
     monitors: Vec<MonitorInfo>,
 }
 
+/// Whether `msg` asks for the wallpaper windows to be rebuilt: a display
+/// change, or the shell's `TaskbarCreated` broadcast after an Explorer
+/// restart.
+pub fn is_desktop_change(msg: u32, taskbar_created: u32) -> bool {
+    msg == WM_DISPLAYCHANGE || (taskbar_created != 0 && msg == taskbar_created)
+}
+
 impl DesktopHost {
     /// Find the desktop and create one wallpaper window per monitor.
     pub fn attach() -> anyhow::Result<Self> {
@@ -116,8 +123,7 @@ impl DesktopHost {
     /// `TaskbarCreated` message (sent when Explorer restarts). Returns whether
     /// a rebuild happened.
     pub fn handle_message(&mut self, msg: u32, taskbar_created: u32) -> anyhow::Result<bool> {
-        let taskbar_restarted = taskbar_created != 0 && msg == taskbar_created;
-        if msg != WM_DISPLAYCHANGE && !taskbar_restarted {
+        if !is_desktop_change(msg, taskbar_created) {
             return Ok(false);
         }
         self.rebuild()?;
@@ -140,6 +146,18 @@ impl DesktopHost {
 impl Drop for DesktopHost {
     fn drop(&mut self) {
         self.destroy_windows();
+    }
+}
+
+#[cfg(test)]
+impl DesktopHost {
+    /// A host over `monitors` with no real windows, for tests of code that
+    /// only needs the monitor list.
+    pub(crate) fn for_test(monitors: Vec<MonitorInfo>) -> Self {
+        Self {
+            parent: HWND(std::ptr::null_mut()),
+            monitors,
+        }
     }
 }
 
@@ -249,6 +267,9 @@ pub fn attached_monitors() -> Vec<MonitorTarget> {
 }
 
 /// Whether the `WorkerW` window behind the desktop icons exists.
+///
+/// Windows 11 shells often have no such `WorkerW`: the wallpaper is then
+/// hosted by `Progman` instead, which works just as well.
 pub fn workerw_found() -> bool {
     workerw_behind_icons().is_some()
 }
@@ -457,5 +478,14 @@ mod tests {
             candidate("WorkerW", None, true),
         ];
         assert_eq!(choose_workerw(&candidates), Some(1));
+    }
+
+    #[test]
+    fn desktop_changes_are_display_changes_and_shell_restarts() {
+        assert!(is_desktop_change(WM_DISPLAYCHANGE, 0));
+        assert!(is_desktop_change(0xC123, 0xC123));
+        // An unrelated message, or a zero taskbar id, is not a rebuild.
+        assert!(!is_desktop_change(0xC124, 0xC123));
+        assert!(!is_desktop_change(0, 0));
     }
 }

@@ -142,11 +142,17 @@ impl<A: MpvApi> Engine for MpvEngine<A> {
     }
 
     fn set_volume(&mut self, volume: u8) -> anyhow::Result<()> {
+        // Remember the value even when the mpv instance does not exist yet:
+        // it is applied as an init option on the first load. Calling into mpv
+        // before init only yields MPV_ERROR_UNINITIALIZED and loses the value.
+        self.volume = volume;
+        if !self.initialized {
+            return Ok(());
+        }
         self.pump_events()?;
         self.api
             .set_property("volume", &volume.to_string())
             .context("setting mpv volume")?;
-        self.volume = volume;
         Ok(())
     }
 
@@ -512,6 +518,29 @@ mod tests {
     }
 
     #[test]
+    fn volume_set_before_init_is_kept_even_when_property_calls_fail() {
+        // Before init mpv rejects property calls with MPV_ERROR_UNINITIALIZED;
+        // the requested volume must be remembered and reach the init options.
+        let mut engine = MpvEngine::with_api(
+            FakeMpvApi {
+                fail_on: Some("property volume"),
+                ..FakeMpvApi::default()
+            },
+            42,
+        );
+
+        engine.set_volume(35).unwrap();
+        engine.load(&wallpaper("a.mp4")).unwrap();
+
+        assert!(calls(&engine).contains(&"option volume=35"));
+        assert!(
+            !calls(&engine)
+                .iter()
+                .any(|call| call.starts_with("property volume"))
+        );
+    }
+
+    #[test]
     fn loading_again_after_stop_reuses_the_initialized_instance() {
         let mut engine = engine();
         engine.load(&wallpaper("a.mp4")).unwrap();
@@ -574,8 +603,10 @@ mod tests {
     }
 
     #[test]
-    fn set_volume_sets_the_volume_property() {
+    fn set_volume_sets_the_volume_property_once_initialized() {
         let mut engine = engine();
+        engine.load(&wallpaper("a.mp4")).unwrap();
+        engine.api.calls.clear();
 
         engine.set_volume(50).unwrap();
 

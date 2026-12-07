@@ -23,9 +23,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 const TRAY_ICON: &[u8] = include_bytes!("../../assets/tray.ico");
 
 /// Menu entries in display order: id, label, action.
-const MENU_ENTRIES: [(&str, &str, TrayAction); 5] = [
+const MENU_ENTRIES: [(&str, &str, TrayAction); 6] = [
     ("pause", "Pause", TrayAction::Pause),
     ("resume", "Resume", TrayAction::Resume),
+    ("auto", "Auto (follow rules)", TrayAction::Auto),
     ("next", "Next wallpaper", TrayAction::Next),
     ("settings", "Settings", TrayAction::OpenSettings),
     ("quit", "Quit", TrayAction::Quit),
@@ -36,6 +37,8 @@ const MENU_ENTRIES: [(&str, &str, TrayAction); 5] = [
 pub enum TrayAction {
     Pause,
     Resume,
+    /// Drop the manual override and let the playback rules decide again.
+    Auto,
     Next,
     OpenSettings,
     Quit,
@@ -246,6 +249,16 @@ fn decode_ico(bytes: &[u8]) -> anyhow::Result<(Vec<u8>, u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_menu_offers_pause_resume_and_auto() {
+        for action in [TrayAction::Pause, TrayAction::Resume, TrayAction::Auto] {
+            assert!(
+                MENU_ENTRIES.iter().any(|(_, _, entry)| *entry == action),
+                "{action:?} is missing from the tray menu"
+            );
+        }
+    }
 
     #[test]
     fn embedded_icon_decodes_to_32_bit_rgba() {
