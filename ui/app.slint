@@ -1,0 +1,302 @@
+import { Button, CheckBox, ComboBox, ScrollView, Slider, TabWidget } from "std-widgets.slint";
+
+export struct WallpaperView {
+    id: string,
+    title: string,
+    kind-label: string,
+    thumbnail: image,
+}
+
+export struct MonitorView {
+    device: string,
+    primary: bool,
+    wallpaper-title: string,
+}
+
+// The settings window; src/ui.rs fills the properties and forwards the
+// callbacks to the application as UiAction values.
+export component AppWindow inherits Window {
+    title: "Orrery";
+    width: 960px;
+    height: 640px;
+    background: #f4f4f6;
+
+    in property <[WallpaperView]> walls;
+    in property <[MonitorView]> monitors;
+    in property <[string]> wall-titles;
+
+    in-out property <bool> pause-on-fullscreen;
+    in-out property <bool> pause-on-battery;
+    in-out property <bool> pause-on-remote-desktop;
+    in-out property <bool> autostart: false;
+    in-out property <float> volume: 50;
+    in-out property <int> selected-wallpaper-index: 0;
+    in-out property <string> selected-monitor;
+
+    callback apply(wallpaper-id: string, monitor: string);
+    callback set-rule(rule: string, value: bool);
+    callback toggle-pause();
+    callback next();
+
+    VerticalLayout {
+        // Header with the global playback controls.
+        Rectangle {
+            height: 56px;
+            background: #ffffff;
+
+            HorizontalLayout {
+                padding-left: 16px;
+                padding-right: 16px;
+                spacing: 8px;
+
+                Text {
+                    text: "Orrery";
+                    font-size: 22px;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                }
+                Rectangle { horizontal-stretch: 1; }
+                Button { text: "Next wallpaper"; clicked => { root.next(); } }
+                Button { text: "Pause / Play"; clicked => { root.toggle-pause(); } }
+            }
+        }
+
+        TabWidget {
+            Tab {
+                title: "Library";
+
+                VerticalLayout {
+                    if root.walls.length == 0 : Text {
+                        text: "The library is empty.";
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+
+                    if root.walls.length > 0 : ScrollView {
+                        FlexboxLayout {
+                            flex-wrap: wrap;
+                            spacing: 12px;
+                            padding: 12px;
+
+                            for wall[index] in root.walls : Rectangle {
+                                width: 220px;
+                                height: 170px;
+                                border-radius: 8px;
+                                border-width: 2px;
+                                border-color: index == root.selected-wallpaper-index ? #2f6fed : #d9d9de;
+                                background: #ffffff;
+
+                                VerticalLayout {
+                                    padding: 8px;
+                                    spacing: 6px;
+
+                                    Rectangle {
+                                        vertical-stretch: 1;
+                                        border-radius: 4px;
+                                        background: #14151a;
+
+                                        Text {
+                                            text: wall.title;
+                                            color: #7d7f8a;
+                                            horizontal-alignment: center;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                        }
+                                        Image {
+                                            width: 100%;
+                                            height: 100%;
+                                            source: wall.thumbnail;
+                                            image-fit: contain;
+                                        }
+                                    }
+                                    Text {
+                                        text: wall.title;
+                                        font-weight: 600;
+                                        overflow: elide;
+                                    }
+                                    Text {
+                                        text: wall.kind-label;
+                                        font-size: 11px;
+                                        color: #6b6b73;
+                                    }
+                                }
+
+                                TouchArea {
+                                    clicked => {
+                                        root.selected-wallpaper-index = index;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            Tab {
+                title: "Monitors";
+
+                VerticalLayout {
+                    padding: 16px;
+                    spacing: 12px;
+
+                    Text {
+                        text: "Monitors";
+                        font-size: 18px;
+                        font-weight: 600;
+                    }
+
+                    for monitor in root.monitors : Rectangle {
+                        height: 64px;
+                        border-radius: 8px;
+                        border-width: 2px;
+                        border-color: monitor.device == root.selected-monitor ? #2f6fed : #d9d9de;
+                        background: #ffffff;
+
+                        HorizontalLayout {
+                            padding-left: 12px;
+                            padding-right: 12px;
+                            spacing: 8px;
+
+                            VerticalLayout {
+                                alignment: center;
+
+                                Text {
+                                    text: monitor.device;
+                                    font-weight: 600;
+                                }
+                                if monitor.primary : Text {
+                                    text: "Primary";
+                                    font-size: 11px;
+                                    color: #2f6fed;
+                                }
+                            }
+                            Rectangle { horizontal-stretch: 1; }
+                            VerticalLayout {
+                                alignment: center;
+
+                                Text {
+                                    text: "Wallpaper";
+                                    font-size: 11px;
+                                    color: #6b6b73;
+                                }
+                                Text { text: monitor.wallpaper-title; }
+                            }
+                        }
+
+                        TouchArea {
+                            clicked => {
+                                root.selected-monitor = monitor.device;
+                            }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+
+                        ComboBox {
+                            horizontal-stretch: 1;
+                            model: root.wall-titles;
+                            current-index <=> root.selected-wallpaper-index;
+                        }
+                        Button {
+                            text: "Apply";
+                            enabled: root.selected-monitor != "" && root.walls.length > 0;
+                            clicked => {
+                                root.apply(root.walls[root.selected-wallpaper-index].id, root.selected-monitor);
+                            }
+                        }
+                        Button {
+                            text: "Apply to all";
+                            enabled: root.walls.length > 0;
+                            clicked => {
+                                root.apply(root.walls[root.selected-wallpaper-index].id, "");
+                            }
+                        }
+                    }
+
+                    Text {
+                        text: root.selected-monitor == "" ? "Select a monitor to assign a wallpaper." : "Selected monitor: " + root.selected-monitor;
+                        color: #6b6b73;
+                        font-size: 12px;
+                    }
+                }
+            }
+
+            Tab {
+                title: "Settings";
+
+                VerticalLayout {
+                    padding: 16px;
+                    spacing: 12px;
+
+                    Text {
+                        text: "Pause rules";
+                        font-size: 18px;
+                        font-weight: 600;
+                    }
+                    CheckBox {
+                        text: "Pause when a fullscreen window is in front";
+                        checked <=> root.pause-on-fullscreen;
+                        toggled => {
+                            root.set-rule("pause_on_fullscreen", root.pause-on-fullscreen);
+                        }
+                    }
+                    CheckBox {
+                        text: "Pause on battery power";
+                        checked <=> root.pause-on-battery;
+                        toggled => {
+                            root.set-rule("pause_on_battery", root.pause-on-battery);
+                        }
+                    }
+                    CheckBox {
+                        text: "Pause in Remote Desktop sessions";
+                        checked <=> root.pause-on-remote-desktop;
+                        toggled => {
+                            root.set-rule("pause_on_remote_desktop", root.pause-on-remote-desktop);
+                        }
+                    }
+
+                    Rectangle {
+                        height: 1px;
+                        background: #d9d9de;
+                    }
+
+                    Text {
+                        text: "General";
+                        font-size: 18px;
+                        font-weight: 600;
+                    }
+                    CheckBox {
+                        text: "Start with Windows";
+                        checked <=> root.autostart;
+                        toggled => {
+                            root.set-rule("autostart", root.autostart);
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+
+                        Text {
+                            text: "Volume";
+                            min-width: 64px;
+                            vertical-alignment: center;
+                        }
+                        Slider {
+                            horizontal-stretch: 1;
+                            minimum: 0;
+                            maximum: 100;
+                            value <=> root.volume;
+                        }
+                        Text {
+                            text: Math.round(root.volume) + "%";
+                            min-width: 40px;
+                            vertical-alignment: center;
+                            horizontal-alignment: right;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
