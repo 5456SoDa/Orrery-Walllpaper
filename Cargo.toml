@@ -1,0 +1,17 @@
+[package]
+name = "orrery"
+version = "0.1.0"
+edition = "2024"
+description = "A live wallpaper engine for Windows, written in Rust"
+license = "GPL-3.0-only"
+
+[lib]
+name = "orrery"
+path = "src/lib.rs"
+
+[[bin]]
+name = "orrery"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
