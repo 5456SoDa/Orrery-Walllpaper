@@ -210,6 +210,11 @@ pub fn run_ui(
     let controller = UiController {
         window: window.as_weak(),
     };
+    // Closing the settings window only hides it: the wallpaper, the tray and
+    // the rules must keep running until the user quits from the tray.
+    window
+        .window()
+        .on_close_requested(|| slint::CloseRequestResponse::HideWindow);
     let timer = slint::Timer::default();
     let mut pump = pump;
     {
@@ -224,7 +229,9 @@ pub fn run_ui(
             .show()
             .map_err(|error| anyhow::anyhow!("showing the settings window failed: {error}"))?;
     }
-    slint::run_event_loop()
+    // Daemon style: hiding the last window (the settings window) must not
+    // stop the event loop; only `UiController::quit` does.
+    slint::run_event_loop_until_quit()
         .map_err(|error| anyhow::anyhow!("the UI event loop failed: {error}"))?;
     Ok(())
 }
