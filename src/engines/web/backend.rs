@@ -85,7 +85,10 @@ const NETWORK_GUARD_SCRIPT: &str = r#"(() => {
         'SecurityError'
       );
     };
-    blocked.prototype = native.prototype;
+    // The stub keeps its own prototype: sharing the native one would leave
+    // `WebSocket.prototype.constructor` pointing at the native constructor,
+    // and `new (WebSocket.prototype.constructor)(...)` would open a real
+    // socket.
     Object.defineProperty(window, name, {
       configurable: true,
       writable: true,

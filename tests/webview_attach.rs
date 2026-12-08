@@ -60,10 +60,22 @@ const HTML: &str = r#"<!doctype html>
     note('ws-threw:' + error.name);
   }
   try {
+    new (WebSocket.prototype.constructor)('wss://example.com/bypass');
+    note('ws-bypass-opened');
+  } catch (error) {
+    note('ws-bypass-threw:' + error.name);
+  }
+  try {
     new RTCPeerConnection();
     note('rtc-opened');
   } catch (error) {
     note('rtc-threw:' + error.name);
+  }
+  try {
+    new (RTCPeerConnection.prototype.constructor)();
+    note('rtc-bypass-opened');
+  } catch (error) {
+    note('rtc-bypass-threw:' + error.name);
   }
 </script>
 </body>
@@ -136,8 +148,16 @@ fn attaches_to_a_wallpaper_window_and_blocks_network() -> anyhow::Result<()> {
         "WebSocket was not blocked: {title:?}"
     );
     assert!(
+        title.contains("ws-bypass-threw:SecurityError"),
+        "WebSocket was reachable through its prototype's constructor: {title:?}"
+    );
+    assert!(
         title.contains("rtc-threw:SecurityError"),
         "RTCPeerConnection was not blocked: {title:?}"
+    );
+    assert!(
+        title.contains("rtc-bypass-threw:SecurityError"),
+        "RTCPeerConnection was reachable through its prototype's constructor: {title:?}"
     );
     // Every external URI the page asked for must have reached the network
     // handler: it was intercepted, not silently dropped or sent.
