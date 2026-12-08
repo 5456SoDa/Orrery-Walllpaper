@@ -5,6 +5,7 @@ pub mod config;
 pub mod engines;
 pub mod ipc;
 pub mod library;
+pub mod lively_info;
 pub mod logging;
 pub mod rules;
 #[cfg(windows)]

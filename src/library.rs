@@ -86,30 +86,32 @@ impl Library {
     /// canonically, so adding the same wallpaper twice returns the existing id
     /// instead of creating a duplicate entry.
     ///
-    /// Web wallpapers (a folder with `index.html`) are detected but rejected:
-    /// the web engine is not part of the MVP, so importing one would only add
-    /// a wallpaper that can never play.
+    /// Web wallpapers (a folder with `index.html`) import their title and
+    /// thumbnail from the folder's `LivelyInfo.json` when it has one.
     pub fn add(&mut self, path: &Path) -> anyhow::Result<String> {
         let Some(kind) = Self::detect_kind(path) else {
             anyhow::bail!("not a supported wallpaper: {}", path.display());
         };
-        if kind == WallpaperKind::Web {
-            anyhow::bail!(
-                "web wallpapers are not supported yet (the web engine is not available in this MVP): {}",
-                path.display()
-            );
-        }
         let path = path.canonicalize()?;
         if let Some(existing) = self.walls.iter().find(|wall| wall.path == path) {
             return Ok(existing.id.clone());
         }
+        let info = if kind == WallpaperKind::Web {
+            crate::lively_info::parse_lively_info(&path)
+        } else {
+            None
+        };
+        let title = info
+            .as_ref()
+            .and_then(|info| info.title.clone())
+            .unwrap_or_else(|| display_title(&path));
         let id = Uuid::new_v4().to_string();
         self.walls.push(WallpaperEntry {
             id: id.clone(),
-            title: display_title(&path),
+            title,
             kind,
             path,
-            thumbnail: None,
+            thumbnail: info.and_then(|info| info.thumbnail),
             origin: WallpaperOrigin::Local,
             sha256: None,
         });
@@ -224,22 +226,41 @@ mod tests {
     }
 
     #[test]
-    fn add_web_folder_is_rejected_with_an_explicit_message() {
+    fn add_web_folder_imports_lively_title_and_thumbnail() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("Aurora Sky");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("index.html"), "<html></html>").unwrap();
+        std::fs::write(
+            folder.join("LivelyInfo.json"),
+            r#"{"Title": "Aurora", "Thumbnail": "preview.jpg"}"#,
+        )
+        .unwrap();
+        let mut lib = Library::default();
+
+        let id = lib.add(&folder).unwrap();
+        let entry = lib.get(&id).unwrap();
+
+        assert_eq!(entry.kind, WallpaperKind::Web);
+        assert_eq!(entry.title, "Aurora");
+        let folder = folder.canonicalize().unwrap();
+        assert_eq!(entry.thumbnail, Some(folder.join("preview.jpg")));
+    }
+
+    #[test]
+    fn add_web_folder_without_lively_info_uses_folder_name() {
         let dir = tempfile::tempdir().unwrap();
         let folder = dir.path().join("Aurora Sky");
         std::fs::create_dir(&folder).unwrap();
         std::fs::write(folder.join("index.html"), "<html></html>").unwrap();
         let mut lib = Library::default();
 
-        let error = lib.add(&folder).unwrap_err();
+        let id = lib.add(&folder).unwrap();
+        let entry = lib.get(&id).unwrap();
 
-        let message = format!("{error:#}");
-        assert!(
-            message.contains("web wallpapers are not supported yet"),
-            "{message}"
-        );
-        assert!(message.contains("web engine"), "{message}");
-        assert!(lib.walls.is_empty());
+        assert_eq!(entry.kind, WallpaperKind::Web);
+        assert_eq!(entry.title, "Aurora Sky");
+        assert_eq!(entry.thumbnail, None);
     }
 
     #[test]

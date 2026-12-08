@@ -753,13 +753,9 @@ impl AppState {
         wallpaper_id: &str,
         monitor: Option<&str>,
     ) -> anyhow::Result<()> {
-        let wallpaper = self
-            .library
-            .get(wallpaper_id)
-            .ok_or_else(|| anyhow!("unknown wallpaper {wallpaper_id}"))?;
         anyhow::ensure!(
-            wallpaper.kind == crate::library::WallpaperKind::Video,
-            "web wallpapers are not supported yet (the web engine is not available in this MVP)"
+            self.library.get(wallpaper_id).is_some(),
+            "unknown wallpaper {wallpaper_id}"
         );
         for device in self.target_devices(monitor)? {
             self.config.monitors.entry(device).or_default().wallpaper_id =
@@ -839,11 +835,6 @@ fn assignments(
                 .wallpaper_id
                 .as_deref()?;
             let wallpaper = library.get(id)?;
-            // The MVP has no web engine: an older library may still hold web
-            // entries, but they can never play.
-            if wallpaper.kind != crate::library::WallpaperKind::Video {
-                return None;
-            }
             Some(crate::engines::Assignment {
                 monitor: monitor.device.clone(),
                 wallpaper: wallpaper.clone(),
@@ -1145,7 +1136,7 @@ mod tests {
     }
 
     #[test]
-    fn assignments_skip_web_wallpapers() {
+    fn assignments_include_web_wallpapers() {
         let mut config = Config::default();
         config.monitors.insert(
             "\\\\.\\DISPLAY1".into(),
@@ -1158,7 +1149,10 @@ mod tests {
         let library = Library { walls: vec![web] };
         let monitors = [monitor("\\\\.\\DISPLAY1")];
 
-        assert!(assignments(&config, &library, &monitors).is_empty());
+        let assignments = assignments(&config, &library, &monitors);
+
+        assert_eq!(assignments.len(), 1);
+        assert_eq!(assignments[0].wallpaper.kind, WallpaperKind::Web);
     }
 
     #[test]
@@ -1206,16 +1200,23 @@ mod tests {
     }
 
     #[test]
-    fn binding_a_web_wallpaper_is_rejected() {
+    fn binding_a_web_wallpaper_is_accepted() {
         let dir = tempfile::tempdir().unwrap();
         let mut state = app_state(dir.path());
         let mut web = wallpaper("web");
         web.kind = WallpaperKind::Web;
         state.library.walls.push(web);
 
-        let error = state.apply_ui_wallpaper("web", None).unwrap_err();
+        // No engine is registered for the monitor in this test, so loading
+        // fails; the binding itself must still be accepted and persisted.
+        let _ = state.apply_ui_wallpaper("web", None);
 
-        assert!(format!("{error:#}").contains("web engine"), "{error:#}");
+        assert_eq!(
+            state.config.monitors["\\\\.\\DISPLAY1"]
+                .wallpaper_id
+                .as_deref(),
+            Some("web")
+        );
     }
 
     #[test]
