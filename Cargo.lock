@@ -3880,7 +3880,6 @@ dependencies = [
  "clap",
  "interprocess",
  "libloading 0.9.1",
- "raw-window-handle",
  "serde",
  "serde_json",
  "slint",
