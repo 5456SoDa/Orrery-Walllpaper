@@ -148,7 +148,9 @@ awareness before creating any window, and the re-check measured 1920x1080.
 - [ ] A web wallpaper (a folder containing `index.html`) is imported and shown
       by the web engine, both from `orrery set <folder>` and from the settings
       UI, and the page is served from `https://wallpaper.local` (external
-      network requests blocked unless enabled).
+      network requests blocked unless enabled). The settings UI has no import
+      control: it lists the library (with the `Web` kind label) and applies the
+      selected wallpaper from the Library or Monitors tab.
 - [ ] Pausing a web wallpaper really suspends its WebView2 instead of only
       hiding it: the log shows `web view suspended`, `measure-idle.ps1` stays
       below 1%, and the `msedgewebview2.exe` processes below `orrery.exe` stay
@@ -158,6 +160,14 @@ awareness before creating any window, and the re-check measured 1920x1080.
       title with Spy++ or any `GetWindowText` tool).
 - [ ] The WebView2 profile lives under `%APPDATA%\Orrery\webview2`, so a
       bundled app never tries to write next to its executable.
+- [ ] DevTools stay unavailable: sending F12 and Ctrl+Shift+I to the WebView2
+      window opens no DevTools window (the keystroke path itself is proven
+      first with F5, which reloads the page), matching
+      `SetAreDevToolsEnabled(false)` in the backend.
+- [ ] 100 open/close cycles of the web view do not leak: repeatedly switching
+      the monitor between the web wallpaper and a video wallpaper recreates the
+      WebView2 100 times, while `orrery.exe` Working Set/private bytes and the
+      `msedgewebview2.exe` process count and memory stay flat.
 
 How to check:
 
@@ -188,6 +198,20 @@ $after = ($targets | ForEach-Object { (Get-Process -Id $_.ProcessId).TotalProces
 
 Resume (`orrery resume`) and watch the page: a paused tick counter must start
 growing again and the log must show `web view resumed`.
+
+DevTools: post `WM_KEYDOWN`/`WM_KEYUP` for F5, F12 and Ctrl+Shift+I to the
+`Chrome_WidgetWin_1` window under `OrreryWallpaper` (F5 must reload the page -
+the tick counter restarts - proving the keys are delivered), then enumerate the
+windows of the `orrery.exe` process tree: no DevTools window may appear.
+
+100 open/close cycles: alternate `orrery set <web folder>` and
+`orrery set <video file>` 100 times. Each switch changes the engine kind, so
+the app stops and closes the web view and creates a fresh one (the WebView2
+child HWND changes every cycle; without `mpv-2.dll` the video set exits 1 with
+`no engine for monitor`, which is expected). Sample `orrery.exe`
+WorkingSet64/PrivateMemorySize64 and the `msedgewebview2.exe` descendants
+(count and summed Working Set) every 10 cycles: none may grow with the cycle
+count.
 
 ## Sign-off
 
