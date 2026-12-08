@@ -33,7 +33,12 @@ impl<A: WebViewApi> WebEngine<A> {
 }
 
 impl<A: WebViewApi> Engine for WebEngine<A> {
-    fn load(&mut self, _wallpaper: &WallpaperEntry) -> anyhow::Result<()> {
+    fn load(&mut self, wallpaper: &WallpaperEntry) -> anyhow::Result<()> {
+        // The folder is bound before every navigation, so a web view reused
+        // for a different wallpaper on this monitor serves the new files.
+        self.api
+            .set_root(&wallpaper.path)
+            .context("binding the wallpaper folder")?;
         if !self.created {
             self.api
                 .create(self.hwnd)
@@ -103,7 +108,7 @@ impl<A: WebViewApi> Engine for WebEngine<A> {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     use crate::engines::{Engine, EngineState};
     use crate::library::{WallpaperEntry, WallpaperKind, WallpaperOrigin};
@@ -129,6 +134,10 @@ mod tests {
     }
 
     impl WebViewApi for FakeWebViewApi {
+        fn set_root(&mut self, root: &Path) -> anyhow::Result<()> {
+            self.record(format!("root {}", root.display()))
+        }
+
         fn create(&mut self, hwnd: isize) -> anyhow::Result<()> {
             self.record(format!("create {hwnd}"))
         }
@@ -182,7 +191,11 @@ mod tests {
 
         assert_eq!(
             calls(&engine),
-            vec!["create 42", "navigate https://wallpaper.local/index.html"]
+            vec![
+                "root walls/aurora",
+                "create 42",
+                "navigate https://wallpaper.local/index.html",
+            ]
         );
         assert_eq!(engine.state(), EngineState::Playing);
     }
@@ -222,6 +235,7 @@ mod tests {
         assert_eq!(
             calls(&engine),
             vec![
+                "root walls/aurora",
                 "create 42",
                 "navigate https://wallpaper.local/index.html",
                 "close",
@@ -243,7 +257,7 @@ mod tests {
         assert!(engine.load(&wallpaper()).is_err());
 
         assert_eq!(engine.state(), EngineState::Idle);
-        assert_eq!(calls(&engine), vec!["create 42"]);
+        assert_eq!(calls(&engine), vec!["root walls/aurora", "create 42"]);
     }
 
     #[test]
@@ -257,7 +271,11 @@ mod tests {
 
         assert_eq!(
             calls(&engine),
-            vec!["create 42", "navigate https://wallpaper.local/index.html"]
+            vec![
+                "root walls/aurora",
+                "create 42",
+                "navigate https://wallpaper.local/index.html",
+            ]
         );
     }
 
@@ -271,7 +289,31 @@ mod tests {
 
         assert_eq!(
             calls(&engine),
-            vec!["navigate https://wallpaper.local/index.html"]
+            vec![
+                "root walls/aurora",
+                "navigate https://wallpaper.local/index.html",
+            ]
+        );
+    }
+
+    #[test]
+    fn loading_a_different_wallpaper_rebinds_the_folder() {
+        let mut engine = engine();
+        engine.load(&wallpaper()).unwrap();
+        engine.api.calls.clear();
+        let mut other = wallpaper();
+        other.id = "other".into();
+        other.path = PathBuf::from("walls/other");
+
+        engine.load(&other).unwrap();
+
+        assert_eq!(
+            calls(&engine),
+            vec![
+                "root walls/other",
+                "navigate https://wallpaper.local/index.html",
+            ],
+            "the reused web view must serve the new wallpaper folder"
         );
     }
 
@@ -287,6 +329,7 @@ mod tests {
         assert_eq!(
             calls(&engine),
             vec![
+                "root walls/aurora",
                 "resume",
                 "visible true",
                 "navigate https://wallpaper.local/index.html",

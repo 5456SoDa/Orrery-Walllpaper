@@ -14,6 +14,7 @@ use tracing::{error, info, warn};
 use windows::Win32::Foundation::{
     ERROR_CLASS_ALREADY_EXISTS, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM,
 };
+use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, RegisterWindowMessageW,
@@ -234,6 +235,16 @@ pub fn run_app_with(options: LaunchOptions) -> anyhow::Result<()> {
 
     let _log_guard = crate::logging::init()?;
     info!("Orrery starting (minimized: {})", options.minimized);
+
+    // WebView2 (web wallpapers) requires an STA thread. Initializing COM here,
+    // before Slint's event loop or any other subsystem can, keeps the main
+    // thread - where every wallpaper window and web view is created - in the
+    // apartment WebView2 needs.
+    // SAFETY: no COM interface is used before this call; passing None for the
+    // reserved pointer is allowed.
+    if let Err(error) = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.ok() {
+        warn!("initializing COM for WebView2 failed: {error}");
+    }
 
     let config_path = Config::path();
     let library_path = data_dir().join("library.json");
