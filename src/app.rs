@@ -1207,7 +1207,10 @@ mod tests {
     fn the_webview2_profile_is_machine_local() {
         let path = local_data_dir();
 
-        assert_eq!(path.file_name().and_then(|name| name.to_str()), Some("Orrery"));
+        assert_eq!(
+            path.file_name().and_then(|name| name.to_str()),
+            Some("Orrery")
+        );
         if let Some(local) = std::env::var_os("LOCALAPPDATA") {
             assert!(
                 path.starts_with(PathBuf::from(local)),
