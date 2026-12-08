@@ -143,6 +143,52 @@ on a 1920x1080 monitor) is fixed: the process now declares PerMonitorV2
 awareness before creating any window, and the re-check measured 1920x1080.
 100% and 150% scaling are still unchecked.
 
+### 12. Web wallpapers (WebView2)
+
+- [ ] A web wallpaper (a folder containing `index.html`) is imported and shown
+      by the web engine, both from `orrery set <folder>` and from the settings
+      UI, and the page is served from `https://wallpaper.local` (external
+      network requests blocked unless enabled).
+- [ ] Pausing a web wallpaper really suspends its WebView2 instead of only
+      hiding it: the log shows `web view suspended`, `measure-idle.ps1` stays
+      below 1%, and the `msedgewebview2.exe` processes below `orrery.exe` stay
+      near 0% with a stable process count.
+- [ ] Resuming brings the page's JavaScript back: its animation continues and
+      a `document.title` tick counter keeps growing (read the WebView2 window
+      title with Spy++ or any `GetWindowText` tool).
+- [ ] The WebView2 profile lives under `%APPDATA%\Orrery\webview2`, so a
+      bundled app never tries to write next to its executable.
+
+How to check:
+
+```powershell
+orrery set C:\path\to\html-wallpaper     # a folder with index.html
+# let it play, then pause and measure:
+orrery pause
+powershell -ExecutionPolicy Bypass -File scripts\measure-idle.ps1 -ProcessName orrery -Seconds 30
+```
+
+`measure-idle.ps1` sums `orrery.exe` only: the WebView2 processes are separate
+(`msedgewebview2.exe`). Other apps on the machine run WebView2 too (Windows
+Search, PC Manager, ...), so measure only the descendants of `orrery.exe` with
+the same `TotalProcessorTime / (elapsed x logical processors)` formula:
+
+```powershell
+$all = Get-CimInstance Win32_Process; $queue = @((Get-Process orrery).Id); $tree = @()
+while ($queue) { $parent = $queue[0]; $queue = @($queue | Select-Object -Skip 1)
+  $kids = @($all | Where-Object ParentProcessId -eq $parent)
+  $tree += $kids; $queue += $kids.ProcessId }
+$targets = @($tree | Where-Object Name -eq 'msedgewebview2.exe')
+$before = ($targets | ForEach-Object { (Get-Process -Id $_.ProcessId).TotalProcessorTime.Ticks } | Measure-Object -Sum).Sum
+Start-Sleep -Seconds 30
+$after = ($targets | ForEach-Object { (Get-Process -Id $_.ProcessId).TotalProcessorTime.Ticks } | Measure-Object -Sum).Sum
+'WebView2 CPU: {0:N3} %' -f ((($after - $before) / [TimeSpan]::TicksPerSecond) / (30 * [Environment]::ProcessorCount) * 100)
+'WebView2 processes: {0}' -f $targets.Count
+```
+
+Resume (`orrery resume`) and watch the page: a paused tick counter must start
+growing again and the log must show `web view resumed`.
+
 ## Sign-off
 
 - [ ] Every item above is PASS, or explicitly deferred by the MVP scope.

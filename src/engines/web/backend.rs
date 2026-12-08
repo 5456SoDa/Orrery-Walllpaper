@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, anyhow, bail};
-use tracing::debug;
+use tracing::{debug, info};
 use url::Url;
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_DENY_CORS, COREWEBVIEW2_PERMISSION_KIND,
@@ -411,6 +411,7 @@ impl WebViewApi for WebView2 {
         unsafe { suspend_core.IsSuspended(&mut is_suspended) }
             .context("reading the web view suspension state")?;
         if is_suspended.as_bool() {
+            info!("web view suspended");
             Ok(())
         } else {
             bail!("WebView2 refused to suspend the web view (it may still be visible)")
@@ -426,6 +427,7 @@ impl WebViewApi for WebView2 {
         if is_suspended.as_bool() {
             // SAFETY: `core3` is a live interface and it is suspended.
             unsafe { core3.Resume() }.context("resuming the web view")?;
+            info!("web view resumed");
         }
         Ok(())
     }
