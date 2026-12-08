@@ -4,6 +4,8 @@ version = "0.1.0"
 edition = "2024"
 description = "A live wallpaper engine for Windows, written in Rust"
 license = "GPL-3.0-only"
+repository = "https://github.com/5456SoDa/Orrery-Walllpaper"
+readme = "README.md"
 
 [lib]
 name = "orrery"

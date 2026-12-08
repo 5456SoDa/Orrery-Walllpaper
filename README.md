@@ -24,6 +24,25 @@ MVP (phase 1): video/GIF wallpapers behind the desktop icons, multi-monitor
 assignment, pause rules, tray icon, settings window and CLI.
 The web engine, the Explore catalog and the installer are later phases.
 
+## Command line
+
+Running `orrery` with no arguments opens the settings window. A running
+instance can be controlled from a terminal:
+
+```powershell
+orrery set "C:\path\to\video.mp4" --monitor \\.\DISPLAY1
+orrery pause
+orrery resume
+orrery next
+orrery list
+orrery diagnose
+orrery quit
+```
+
+If no instance is running, the command starts one automatically. Use
+`orrery --minimized` to start hidden in the tray (this is what autostart
+uses).
+
 ## Building
 
 See [docs/BUILDING.md](docs/BUILDING.md) for prerequisites (Rust with the MSVC
