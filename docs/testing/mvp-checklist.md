@@ -158,8 +158,9 @@ awareness before creating any window, and the re-check measured 1920x1080.
 - [ ] Resuming brings the page's JavaScript back: its animation continues and
       a `document.title` tick counter keeps growing (read the WebView2 window
       title with Spy++ or any `GetWindowText` tool).
-- [ ] The WebView2 profile lives under `%APPDATA%\Orrery\webview2`, so a
-      bundled app never tries to write next to its executable.
+- [ ] The WebView2 profile lives under `%LOCALAPPDATA%\Orrery\webview2`, so a
+      bundled app never tries to write next to its executable and the large
+      cache stays out of the roaming profile.
 - [ ] DevTools stay unavailable: sending F12 and Ctrl+Shift+I to the WebView2
       window opens no DevTools window (the keystroke path itself is proven
       first with F5, which reloads the page), matching
@@ -170,6 +171,14 @@ awareness before creating any window, and the re-check measured 1920x1080.
       `msedgewebview2.exe` process count and memory stay flat.
 
 How to check:
+
+Network access and permissions: external requests are blocked by default.
+Enabling network is config-only for now: set `"network_enabled": true` under
+`general` in `%APPDATA%\Orrery\config.json` and restart Orrery (the Settings
+tab has no control for it). Browser permissions (camera, microphone, ...)
+stay denied by default and there is no UI to grant them yet - that is
+deferred. The Settings volume slider only affects video wallpapers: a web
+wallpaper controls its own audio.
 
 ```powershell
 orrery set C:\path\to\html-wallpaper     # a folder with index.html

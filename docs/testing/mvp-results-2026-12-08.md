@@ -28,7 +28,7 @@ from [`mvp-results-2026-12-07.md`](mvp-results-2026-12-07.md).
 | 1 | Imported/shown/applied from `orrery set` and the settings UI, served from `https://wallpaper.local`, external network blocked | PASS | `orrery list` + config show the entry; page origin is `https://wallpaper.local`; the listener saw zero connections from the page; the UI was driven through UI Automation and changed the binding back to the web wallpaper |
 | 2 | Pause really suspends WebView2 | PASS | Log `web view suspended`; title frozen; `measure-idle` 0.036%; WebView2 tree 0.013%, 6 processes with identical PIDs before/after |
 | 3 | Resume brings JavaScript back | PASS | Log `web view resumed`; tick 516 -> 523 -> 530 -> 537 |
-| 4 | WebView2 profile under `%APPDATA%\Orrery\webview2` | PASS | `EBWebView` exists in that folder; no profile was created next to the executable |
+| 4 | WebView2 profile under `%LOCALAPPDATA%\Orrery\webview2` | PASS | `EBWebView` exists in that folder; no profile was created next to the executable |
 | 5 | DevTools stay unavailable | PASS | F12 and Ctrl+Shift+I (delivery proven by an F5 reload control) opened no DevTools window in the `orrery.exe` process tree; the backend sets `SetAreDevToolsEnabled(false)` |
 | 6 | 100 open/close cycles do not leak | PASS | 100 cycles in 89.8 s, a distinct WebView2 HWND every cycle, `orrery.exe` 98.9 -> 99.1 MB Working Set / 118.4 MB private bytes, 6 `msedgewebview2.exe` processes throughout |
 
@@ -143,13 +143,20 @@ tick after resume: 516 -> 523 -> 530 -> 537
 After the app had run with the web wallpaper:
 
 ```text
-> Get-ChildItem %APPDATA%\Orrery\webview2
+> Get-ChildItem %LOCALAPPDATA%\Orrery\webview2
 EBWebView
 ```
 
-`create_engines` passes `data_dir()\webview2` to
+`create_engines` passes `local_data_dir()\webview2` to
 `WebView2::with_data_directory`, and no WebView2 profile appeared next to
-`target\debug\orrery.exe`.
+`target\debug\orrery.exe`. The profile is a machine-local cache, so it lives
+in `%LOCALAPPDATA%` while the config and library stay in `%APPDATA%`.
+
+The original acceptance run created the profile under the old
+`%APPDATA%\Orrery\webview2` path. After the move, a portable run with
+`APPDATA` and `LOCALAPPDATA` pointed at temp folders re-checked it:
+`EBWebView` appeared under `%LOCALAPPDATA%\Orrery\webview2` and
+`%APPDATA%\Orrery\webview2` did not exist.
 
 ### 5. DevTools unavailable - PASS (keystroke probe)
 
@@ -200,6 +207,42 @@ A new HWND every cycle means the web view was really destroyed and recreated,
 not reused. Memory is flat after the first sample (the first WebView2 tree
 Working Set is the warm-up); no growth with the cycle count.
 
+## Open items
+
+These are known and deliberately not fixed in this pass.
+
+### Multiple monitors share one WebView2 user-data folder - OPEN
+
+`create_engines` gives every web engine the same profile directory
+(`%LOCALAPPDATA%\Orrery\webview2`). One WebView2 environment with several
+controllers on different monitors is normally supported, but this machine has
+a single monitor, so it was not tested and must not be changed blindly.
+
+Manual test on a two-monitor machine: bind a web wallpaper to both monitors,
+restart Orrery, and check that both views render, that no
+`creating the web view ... failed` / `WebView2` error appears in
+`%APPDATA%\Orrery\logs`, and that no `EBWebView` lock error is logged. If
+sharing fails, give each monitor its own subfolder (for example
+`webview2\<monitor-device>`).
+
+### Permission granting UI - deferred
+
+The backend denies every browser permission by default and only grants a kind
+to the wallpaper origin when a `Permissions` flag is set. Nothing sets those
+flags: a granting UI (and the config behind it) is deferred. The handler now
+also refuses requests from any other origin and clears
+`SetSavesInProfile`, so a denial is never remembered in the profile.
+
+### WebSocket handshake from a worker scope - known gap
+
+The injected guard blocks `WebSocket` in the document scope. Inside a worker
+the guard never runs, and a `WebResourceRequested` filter for
+`COREWEBVIEW2_WEB_RESOURCE_CONTEXT_WEBSOCKET` suppressed every resource event
+on the tested runtime (145), while `ws(s)://` filters with the ALL context
+never delivered the worker handshake. The ws/wss filters are therefore not
+registered; worker `http(s)` fetches are still blocked (covered by the
+all-source-kinds filter).
+
 ## Other commands run
 
 ```text
@@ -208,7 +251,7 @@ cargo test --test webview_attach -- --ignored
   test result: ok. 1 passed; 0 failed; 0 ignored
 
 cargo test
-  156 lib tests + 2 bin tests + integration tests (autostart_registry, diagnose_smoke,
+  168 lib tests + 2 bin tests + integration tests (autostart_registry, diagnose_smoke,
   ipc_roundtrip): all pass; desktop_attach, tray_lifecycle and webview_attach stay
   ignored by default
 
