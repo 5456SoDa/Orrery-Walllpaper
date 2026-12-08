@@ -62,7 +62,18 @@ impl<A: WebViewApi> Engine for WebEngine<A> {
         match self.state {
             EngineState::Playing => {
                 self.api.set_visible(false).context("hiding the web view")?;
-                self.api.suspend().context("suspending the web view")?;
+                if let Err(error) = self.api.suspend() {
+                    // The web view is hidden but was not suspended. Staying
+                    // `Playing` while hidden would leave nothing able to bring
+                    // it back (resume on a playing engine is a no-op), so show
+                    // it again before reporting the failure.
+                    return Err(match self.api.set_visible(true) {
+                        Ok(()) => error.context("suspending the web view"),
+                        Err(restore) => error.context(format!(
+                            "suspending the web view (showing it again also failed: {restore:#})"
+                        )),
+                    });
+                }
                 self.state = EngineState::Paused;
                 Ok(())
             }
@@ -97,7 +108,8 @@ impl<A: WebViewApi> Engine for WebEngine<A> {
 
     fn set_volume(&mut self, _volume: u8) -> anyhow::Result<()> {
         // Web wallpapers control their own audio inside the page; there is no
-        // engine-level volume to set.
+        // engine-level volume to set. The settings slider therefore only
+        // affects video wallpapers (documented in the web checklist).
         Ok(())
     }
 
@@ -346,6 +358,34 @@ mod tests {
         assert!(engine.resume().is_err());
         assert!(calls(&engine).is_empty());
         assert_eq!(engine.state(), EngineState::Idle);
+    }
+
+    #[test]
+    fn a_failed_suspend_shows_the_web_view_again_and_stays_playing() {
+        let mut engine = WebEngine::with_api(
+            FakeWebViewApi {
+                fail_on: Some("suspend"),
+                ..FakeWebViewApi::default()
+            },
+            42,
+        );
+        engine.load(&wallpaper()).unwrap();
+        engine.api.calls.clear();
+
+        assert!(engine.pause().is_err());
+
+        // Hiding, the failed suspend, and the restore: the wallpaper is
+        // visible again and the engine still reports Playing, so a later
+        // pause retry or a resume can act on it.
+        assert_eq!(
+            calls(&engine),
+            vec!["visible false", "suspend", "visible true"]
+        );
+        assert_eq!(engine.state(), EngineState::Playing);
+
+        engine.api.fail_on = None;
+        engine.pause().unwrap();
+        assert_eq!(engine.state(), EngineState::Paused);
     }
 
     #[test]
