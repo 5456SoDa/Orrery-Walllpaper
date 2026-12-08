@@ -3,7 +3,9 @@
 //! Creates a wallpaper-like Win32 window, embeds a [`WebView2`] into it,
 //! serves a local HTML page through the `wallpaper.local` virtual host, waits
 //! for the navigation to complete and checks that the page's external
-//! requests were intercepted by the sandbox instead of leaving the machine.
+//! requests - including ones from a cross-origin iframe and a shared worker -
+//! were intercepted or cancelled by the sandbox instead of leaving the
+//! machine.
 //!
 //! It needs a desktop and the WebView2 runtime, so it is ignored by default:
 //!
@@ -33,16 +35,17 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 
 const WINDOW_CLASS: PCWSTR = w!("OrreryWebviewAttachTest");
 
-/// Local page: an external image, an external fetch, a WebSocket and a WebRTC
-/// peer connection - everything the sandbox must intercept. The page writes
-/// its own findings into `document.title`, which the backend reports back
-/// through `last_title`.
+/// Local page: an external image, an external fetch, a WebSocket, a WebRTC
+/// peer connection, a cross-origin iframe and a shared worker - everything the
+/// sandbox must intercept. The page writes its own findings into
+/// `document.title`, which the backend reports back through `last_title`.
 const HTML: &str = r#"<!doctype html>
 <html>
 <head><meta charset="utf-8"><title>Orrery WebView2 attach test</title></head>
 <body>
 <h1>Orrery WebView2 attach test</h1>
 <img src="https://example.com/pixel.png" alt="">
+<iframe src="https://example.com/frame.html" hidden></iframe>
 <script>
   const report = [];
   const note = (text) => {
@@ -77,9 +80,29 @@ const HTML: &str = r#"<!doctype html>
   } catch (error) {
     note('rtc-bypass-threw:' + error.name);
   }
+  // A shared worker is a scope where the document guard script never runs:
+  // its external fetch must still reach the network handler and be blocked.
+  try {
+    const shared = new SharedWorker('shared.js');
+    shared.port.onmessage = (event) => note('shared:' + event.data);
+    shared.port.postMessage('fetch');
+  } catch (error) {
+    note('shared-threw:' + error.name);
+  }
 </script>
 </body>
 </html>
+"#;
+
+/// Shared worker script: runs in a worker scope, outside the document guard.
+const SHARED_WORKER: &str = r#"onconnect = (event) => {
+  const port = event.ports[0];
+  port.onmessage = () => {
+    fetch('https://example.com/shared-worker-leak')
+      .then((response) => port.postMessage('resolved:' + response.status))
+      .catch((error) => port.postMessage('rejected:' + error.name));
+  };
+};
 "#;
 
 #[test]
@@ -87,7 +110,11 @@ const HTML: &str = r#"<!doctype html>
 fn attaches_to_a_wallpaper_window_and_blocks_network() -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
     std::fs::write(root.path().join("index.html"), HTML)?;
+    std::fs::write(root.path().join("shared.js"), SHARED_WORKER)?;
     let data = tempfile::tempdir()?;
+    // The host is a plain top-level window rather than the app's
+    // `OrreryWallpaper` child window: WebView2 only needs a valid HWND, and
+    // the desktop-attach test covers the real parent separately.
     let hwnd = create_window()?;
 
     let mut backend =
@@ -107,10 +134,9 @@ fn attaches_to_a_wallpaper_window_and_blocks_network() -> anyhow::Result<()> {
         stats.navigation_failures, 0,
         "the local page failed to load: {stats:?}"
     );
-    assert_eq!(
-        stats.navigations_blocked, 0,
-        "the wallpaper's own page was blocked: {stats:?}"
-    );
+    // `navigations_blocked` is not asserted to be zero here: the page's
+    // cross-origin iframe is expected to be cancelled (checked below). The
+    // completed navigation above proves the wallpaper's own page loaded.
 
     let deadline = Instant::now() + TIMEOUT;
     let blocked = pump_until(deadline, || backend.stats().external_requests_blocked > 0);
@@ -166,6 +192,51 @@ fn attaches_to_a_wallpaper_window_and_blocks_network() -> anyhow::Result<()> {
     assert!(
         uris.iter().any(|uri| uri.starts_with(expected)),
         "{expected} never reached the network handler: {uris:?}"
+    );
+
+    // A cross-origin iframe is a subframe navigation: it must be cancelled by
+    // the frame navigation handler (and its document request is also answered
+    // with a 403 by the network handler).
+    let deadline = Instant::now() + TIMEOUT;
+    assert!(
+        pump_until(deadline, || backend.stats().navigations_blocked > 0),
+        "the cross-origin iframe was not cancelled: {:?}",
+        backend.stats()
+    );
+
+    // The shared worker is a scope the document guard script never runs in.
+    // Its external fetch must still reach the network handler - the filter is
+    // registered for every request source kind - and be answered with a 403.
+    let expected = "https://example.com/shared-worker-leak";
+    let deadline = Instant::now() + TIMEOUT;
+    let seen = pump_until(deadline, || {
+        backend
+            .requested_uris()
+            .iter()
+            .any(|uri| uri.starts_with(expected))
+    });
+    assert!(
+        seen,
+        "{expected} never reached the network handler from the shared worker: {:?}",
+        backend.requested_uris()
+    );
+    // The worker itself must observe a failed fetch, not a delivered response.
+    let deadline = Instant::now() + TIMEOUT;
+    let reported = pump_until(deadline, || {
+        backend.last_title().is_some_and(|title| {
+            title.contains("shared:rejected") || title.contains("shared:resolved")
+        })
+    });
+    let title = backend.last_title().unwrap_or_default();
+    assert!(
+        reported && title.contains("shared:rejected"),
+        "the shared worker did not observe the blocked fetch: {title:?}"
+    );
+    assert_eq!(
+        backend.stats().external_requests_allowed,
+        0,
+        "a worker request escaped the sandbox: {:?}",
+        backend.stats()
     );
 
     // Rebinding the live web view to another folder must replace the mapping

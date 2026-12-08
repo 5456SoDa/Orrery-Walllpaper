@@ -24,15 +24,18 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, anyhow, bail};
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 use url::Url;
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_DENY_CORS, COREWEBVIEW2_PERMISSION_KIND,
     COREWEBVIEW2_PERMISSION_KIND_CAMERA, COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ,
     COREWEBVIEW2_PERMISSION_KIND_GEOLOCATION, COREWEBVIEW2_PERMISSION_KIND_MICROPHONE,
-    COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS, COREWEBVIEW2_PERMISSION_STATE_ALLOW,
-    COREWEBVIEW2_PERMISSION_STATE_DENY, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL, ICoreWebView2,
-    ICoreWebView2_3, ICoreWebView2Environment,
+    COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS, COREWEBVIEW2_PERMISSION_STATE,
+    COREWEBVIEW2_PERMISSION_STATE_ALLOW, COREWEBVIEW2_PERMISSION_STATE_DENY,
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL, COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL,
+    ICoreWebView2, ICoreWebView2_3, ICoreWebView2_22, ICoreWebView2Environment,
+    ICoreWebView2NavigationStartingEventArgs, ICoreWebView2PermissionRequestedEventArgs3,
+    ICoreWebView2WebResourceRequestedEventArgs,
 };
 use webview2_com::{
     DocumentTitleChangedEventHandler, NavigationCompletedEventHandler,
@@ -65,15 +68,17 @@ const DIAGNOSTIC_HISTORY: usize = 64;
 /// Injected into every frame while external network access is disabled.
 ///
 /// `WebSocket` and `RTCPeerConnection` do not go through the WebView2 resource
-/// loader, so the `WebResourceRequested` filter never sees them; the page
-/// globals are replaced with throwing stubs instead. The originals are never
-/// reachable again from the guarded document.
+/// loader in the document scope, so the `WebResourceRequested` filter never
+/// sees them there; the page globals are replaced with throwing stubs
+/// instead. The originals are never reachable again from the guarded
+/// document.
 ///
-/// Residual risk: a worker global (created from `Worker`/`SharedWorker`) is a
-/// fresh scope that does not run document initialization scripts, and newer
-/// APIs such as `WebTransport` are not guarded. `http(s)` traffic from any
-/// scope still passes the `WebResourceRequested` filter, but WebSocket and
-/// WebRTC inside a worker are not blocked by this script.
+/// A worker global (created from `Worker`/`SharedWorker`/a service worker) is
+/// a fresh scope that does not run document initialization scripts, and newer
+/// APIs such as `WebTransport` are not guarded. Worker `http(s)` requests are
+/// covered by the `WebResourceRequested` filters, which are registered for
+/// every request source kind (see [`register_network_filters`]); a WebSocket
+/// handshake started inside a worker and WebRTC traffic there are not.
 const NETWORK_GUARD_SCRIPT: &str = r#"(() => {
   const guard = (name, native) => {
     if (typeof native !== 'function') {
@@ -127,6 +132,66 @@ fn decide_resource(uri: &str, network_enabled: bool) -> ResourceDecision {
         ResourceDecision::Allow
     } else {
         ResourceDecision::Block
+    }
+}
+
+/// Decide one resource request whose URI may not have been readable.
+///
+/// A URI that could not be read is blocked: by default WebView2 would send the
+/// request, so "no decision" must never mean "allow".
+fn decide_request(uri: Option<&str>, network_enabled: bool) -> ResourceDecision {
+    match uri {
+        Some(uri) => decide_resource(uri, network_enabled),
+        None => ResourceDecision::Block,
+    }
+}
+
+/// Whether a navigation may proceed, given the URI read from its event args.
+///
+/// `None` means the URI getter failed; the navigation is cancelled because an
+/// unhandled navigation would otherwise be allowed.
+fn navigation_allowed(uri: Option<&str>, root_url: &Url) -> bool {
+    uri.and_then(|uri| Url::parse(uri).ok())
+        .is_some_and(|target| decide_navigation(&target, root_url) == NavigationDecision::Allow)
+}
+
+/// What the permission handler does with one request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PermissionDecision {
+    /// The state to report to WebView2.
+    state: COREWEBVIEW2_PERMISSION_STATE,
+    /// Whether this request was denied (for the stats).
+    denied: bool,
+}
+
+/// Decide one browser permission request.
+///
+/// Permissions are only ever granted to the wallpaper's own origin and only
+/// for kinds the policy explicitly allows. An unreadable permission kind or
+/// origin is denied: WebView2's default state would otherwise apply.
+fn permission_decision(
+    kind: Option<COREWEBVIEW2_PERMISSION_KIND>,
+    origin: Option<&str>,
+    root_url: &Url,
+    permissions: &Permissions,
+) -> PermissionDecision {
+    let from_wallpaper = origin
+        .and_then(|origin| Url::parse(origin).ok())
+        .is_some_and(|origin| decide_navigation(&origin, root_url) == NavigationDecision::Allow);
+    let allowed = from_wallpaper
+        && kind
+            .and_then(policy_permission_kind)
+            .is_some_and(|kind| permission_allowed(kind, permissions));
+    if allowed {
+        PermissionDecision {
+            state: COREWEBVIEW2_PERMISSION_STATE_ALLOW,
+            denied: false,
+        }
+    } else {
+        PermissionDecision {
+            state: COREWEBVIEW2_PERMISSION_STATE_DENY,
+            denied: true,
+        }
     }
 }
 
@@ -467,9 +532,15 @@ fn apply_sandbox_settings(core: &ICoreWebView2) -> anyhow::Result<()> {
 
 /// Serve `root` at `https://wallpaper.local`.
 fn map_virtual_host_on(core: &ICoreWebView2, root: &Path) -> anyhow::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+
     let core3: ICoreWebView2_3 = core.cast().context("casting to ICoreWebView2_3")?;
     let host = HSTRING::from(WALLPAPER_HOST);
-    let folder = HSTRING::from(root.to_string_lossy().as_ref());
+    // The path is an OS string: a wallpaper folder may contain characters
+    // that are not valid Unicode, so the HSTRING is built from its UTF-16
+    // form instead of a lossy `to_string_lossy` round trip.
+    let wide: Vec<u16> = root.as_os_str().encode_wide().collect();
+    let folder = HSTRING::from_wide(&wide);
     // SAFETY: `core3` is live and both strings outlive the call.
     unsafe {
         core3.SetVirtualHostNameToFolderMapping(
@@ -492,29 +563,35 @@ fn register_sandbox_handlers(
     let root_url = wallpaper_root_url();
     let mut token = 0i64;
 
+    // The main frame and every subframe share one navigation policy: an
+    // iframe is a fresh document that must not escape the wallpaper origin
+    // either.
     let started = Arc::clone(counters);
+    let navigation_root = root_url.clone();
     let navigation_handler = NavigationStartingEventHandler::create(Box::new(move |_, args| {
-        let Some(args) = args else {
-            return Ok(());
-        };
-        started.navigations_started.fetch_add(1, Ordering::Relaxed);
-        let mut uri = PWSTR::null();
-        // SAFETY: `args` is live and `uri` is a valid out pointer.
-        unsafe { args.Uri(&mut uri) }?;
-        let uri = take_pwstr(uri);
-        let allowed = Url::parse(&uri)
-            .map(|target| decide_navigation(&target, &root_url) == NavigationDecision::Allow)
-            .unwrap_or(false);
-        if !allowed {
-            // SAFETY: `args` is live.
-            unsafe { args.SetCancel(true) }?;
-            started.navigations_blocked.fetch_add(1, Ordering::Relaxed);
+        if let Some(args) = args {
+            handle_navigation_starting(&args, &navigation_root, &started);
         }
         Ok(())
     }));
     // SAFETY: `core` is live on this thread.
     unsafe { core.add_NavigationStarting(&navigation_handler, &mut token) }
         .context("subscribing to NavigationStarting")?;
+
+    let started = Arc::clone(counters);
+    let frame_root = root_url.clone();
+    // The core-level FrameNavigationStarting event reuses the navigation
+    // handler type; only the frame's own event has a frame-specific one.
+    let frame_navigation_handler =
+        NavigationStartingEventHandler::create(Box::new(move |_, args| {
+            if let Some(args) = args {
+                handle_navigation_starting(&args, &frame_root, &started);
+            }
+            Ok(())
+        }));
+    // SAFETY: `core` is live on this thread.
+    unsafe { core.add_FrameNavigationStarting(&frame_navigation_handler, &mut token) }
+        .context("subscribing to FrameNavigationStarting")?;
 
     let completed = Arc::clone(counters);
     let completed_handler = NavigationCompletedEventHandler::create(Box::new(move |_, args| {
@@ -573,37 +650,57 @@ fn register_sandbox_handlers(
         .context("subscribing to NewWindowRequested")?;
 
     let denied = Arc::clone(counters);
+    let permission_root = root_url;
     let permission_handler = PermissionRequestedEventHandler::create(Box::new(move |_, args| {
         let Some(args) = args else {
             return Ok(());
         };
         let mut kind = COREWEBVIEW2_PERMISSION_KIND::default();
         // SAFETY: `args` is live and `kind` is a valid out pointer.
-        unsafe { args.PermissionKind(&mut kind) }?;
-        let allowed =
-            policy_permission_kind(kind).is_some_and(|kind| permission_allowed(kind, &permissions));
-        let state = if allowed {
-            COREWEBVIEW2_PERMISSION_STATE_ALLOW
-        } else {
-            denied.permissions_denied.fetch_add(1, Ordering::Relaxed);
-            COREWEBVIEW2_PERMISSION_STATE_DENY
+        let kind = match unsafe { args.PermissionKind(&mut kind) } {
+            Ok(()) => Some(kind),
+            Err(error) => {
+                warn!("reading a permission kind failed ({error}); denying the request");
+                None
+            }
         };
+        let mut uri = PWSTR::null();
+        // SAFETY: `args` is live and `uri` is a valid out pointer.
+        let origin = match unsafe { args.Uri(&mut uri) } {
+            Ok(()) => Some(take_pwstr(uri)),
+            Err(error) => {
+                warn!("reading a permission origin failed ({error}); denying the request");
+                None
+            }
+        };
+        let decision = permission_decision(kind, origin.as_deref(), &permission_root, &permissions);
+        if decision.denied {
+            denied.permissions_denied.fetch_add(1, Ordering::Relaxed);
+        }
         // SAFETY: `args` is live and `state` is a plain value.
-        unsafe { args.SetState(state) }?;
+        if let Err(error) = unsafe { args.SetState(decision.state) } {
+            warn!("reporting a permission decision failed: {error}");
+        }
+        // Never remember a permission choice in the profile: every request is
+        // decided from the policy again. Runtimes without the _3 interface
+        // keep the default (save in profile), so the cast is best-effort.
+        match args.cast::<ICoreWebView2PermissionRequestedEventArgs3>() {
+            Ok(args) => {
+                // SAFETY: `args` is live.
+                if let Err(error) = unsafe { args.SetSavesInProfile(false) } {
+                    warn!("keeping a permission decision out of the profile failed: {error}");
+                }
+            }
+            Err(_) => debug!("this WebView2 runtime has no SavesInProfile setting"),
+        }
         Ok(())
     }));
     // SAFETY: `core` is live on this thread.
     unsafe { core.add_PermissionRequested(&permission_handler, &mut token) }
         .context("subscribing to PermissionRequested")?;
 
-    for filter in ["http://*/*", "https://*/*"] {
-        let filter = HSTRING::from(filter);
-        // SAFETY: `core` is live and the filter string outlives the call.
-        unsafe {
-            core.AddWebResourceRequestedFilter(&filter, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL)
-        }
-        .context("registering the network request filter")?;
-    }
+    register_network_filters(core)?;
+
     let requests = Arc::clone(counters);
     let network = Arc::clone(network_enabled);
     let environment = environment.clone();
@@ -612,35 +709,33 @@ fn register_sandbox_handlers(
             return Ok(());
         };
         // SAFETY: `args` is live for the duration of the callback.
-        let request = unsafe { args.Request() }?;
-        let mut uri = PWSTR::null();
-        // SAFETY: `request` is live and `uri` is a valid out pointer.
-        unsafe { request.Uri(&mut uri) }?;
-        let uri = take_pwstr(uri);
-        debug!("webview resource request: {uri}");
-        requests.record_request(&uri);
-        match decide_resource(&uri, network.load(Ordering::Relaxed)) {
+        let uri = match unsafe { args.Request() }.and_then(|request| {
+            let mut uri = PWSTR::null();
+            // SAFETY: `request` is live and `uri` is a valid out pointer.
+            unsafe { request.Uri(&mut uri) }?;
+            Ok(take_pwstr(uri))
+        }) {
+            Ok(uri) => Some(uri),
+            Err(error) => {
+                warn!("reading a resource request URI failed ({error}); blocking the request");
+                None
+            }
+        };
+        if let Some(uri) = &uri {
+            debug!("webview resource request: {uri}");
+            requests.record_request(uri);
+        }
+        match decide_request(uri.as_deref(), network.load(Ordering::Relaxed)) {
             // Requests for the wallpaper host are normally served by the
             // virtual host mapping without reaching this handler; if one does,
             // there is nothing to block.
-            ResourceDecision::Allow if uri_is_wallpaper(&uri) => {}
+            ResourceDecision::Allow if uri.as_deref().is_some_and(uri_is_wallpaper) => {}
             ResourceDecision::Allow => {
                 requests
                     .external_requests_allowed
                     .fetch_add(1, Ordering::Relaxed);
             }
-            ResourceDecision::Block => {
-                let reason = HSTRING::from("Forbidden");
-                let headers = HSTRING::new();
-                // SAFETY: `environment` is live; no content stream is given.
-                let response =
-                    unsafe { environment.CreateWebResourceResponse(None, 403, &reason, &headers) }?;
-                // SAFETY: `args` and `response` are live.
-                unsafe { args.SetResponse(&response) }?;
-                requests
-                    .external_requests_blocked
-                    .fetch_add(1, Ordering::Relaxed);
-            }
+            ResourceDecision::Block => block_request(&args, &environment, &requests),
         }
         Ok(())
     }));
@@ -649,6 +744,111 @@ fn register_sandbox_handlers(
         .context("subscribing to WebResourceRequested")?;
 
     Ok(())
+}
+
+/// Police one navigation (main frame or subframe) against the wallpaper
+/// origin.
+///
+/// Cancels the navigation unless it stays inside the wallpaper origin. An
+/// unreadable URI is cancelled too: WebView2 allows an unhandled navigation by
+/// default. Failures are logged instead of returned, so no error path can
+/// accidentally leave the navigation allowed.
+fn handle_navigation_starting(
+    args: &ICoreWebView2NavigationStartingEventArgs,
+    root_url: &Url,
+    counters: &Counters,
+) {
+    counters.navigations_started.fetch_add(1, Ordering::Relaxed);
+    let mut uri = PWSTR::null();
+    // SAFETY: `args` is live and `uri` is a valid out pointer.
+    let uri = match unsafe { args.Uri(&mut uri) } {
+        Ok(()) => Some(take_pwstr(uri)),
+        Err(error) => {
+            warn!("reading a navigation URI failed ({error}); cancelling the navigation");
+            None
+        }
+    };
+    if navigation_allowed(uri.as_deref(), root_url) {
+        return;
+    }
+    // SAFETY: `args` is live.
+    if let Err(error) = unsafe { args.SetCancel(true) } {
+        warn!("cancelling a navigation failed: {error}");
+    }
+    counters.navigations_blocked.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Register the WebView2 resource filters the network handler listens on.
+///
+/// `ICoreWebView2_22::AddWebResourceRequestedFilterWithRequestSourceKinds` is
+/// used when the runtime has it: the legacy filter only raises events for the
+/// main frame and its same-origin iframes, so service workers, shared workers
+/// and cross-origin iframes could reach the network behind the sandbox's back.
+/// On a runtime without the _22 interface the legacy filter is registered
+/// instead and the lost worker coverage is logged.
+///
+/// A WebSocket filter is deliberately not registered:
+/// `COREWEBVIEW2_WEB_RESOURCE_CONTEXT_WEBSOCKET` suppressed every
+/// WebResourceRequested event on the tested runtime (145), and a `ws(s)://`
+/// filter with the ALL context never delivered a worker WebSocket handshake.
+/// The injected guard still blocks WebSockets in the document scope; a worker
+/// WebSocket is the remaining hole.
+fn register_network_filters(core: &ICoreWebView2) -> anyhow::Result<()> {
+    if let Ok(core22) = core.cast::<ICoreWebView2_22>() {
+        for pattern in ["http://*/*", "https://*/*"] {
+            let filter = HSTRING::from(pattern);
+            // SAFETY: `core22` is live and the filter string outlives the call.
+            unsafe {
+                core22.AddWebResourceRequestedFilterWithRequestSourceKinds(
+                    &filter,
+                    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+                    COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL,
+                )
+            }
+            .with_context(|| format!("registering the network request filter {pattern}"))?;
+        }
+        debug!("network filters cover every request source kind");
+    } else {
+        warn!(
+            "this WebView2 runtime lacks ICoreWebView2_22: requests from workers \
+             and cross-origin iframes are not covered by the network sandbox"
+        );
+        for pattern in ["http://*/*", "https://*/*"] {
+            let filter = HSTRING::from(pattern);
+            // SAFETY: `core` is live and the filter string outlives the call.
+            unsafe {
+                core.AddWebResourceRequestedFilter(&filter, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL)
+            }
+            .context("registering the network request filter")?;
+        }
+    }
+    Ok(())
+}
+
+/// Answer a resource request with a local 403 so it never leaves the machine.
+///
+/// Failures are logged and the attempt is still counted: a request the sandbox
+/// meant to block must never disappear silently.
+fn block_request(
+    args: &ICoreWebView2WebResourceRequestedEventArgs,
+    environment: &ICoreWebView2Environment,
+    counters: &Counters,
+) {
+    let reason = HSTRING::from("Forbidden");
+    let headers = HSTRING::new();
+    // SAFETY: `environment` is live; no content stream is given.
+    match unsafe { environment.CreateWebResourceResponse(None, 403, &reason, &headers) } {
+        Ok(response) => {
+            // SAFETY: `args` and `response` are live.
+            if let Err(error) = unsafe { args.SetResponse(&response) } {
+                warn!("answering a blocked request with 403 failed: {error}");
+            }
+        }
+        Err(error) => warn!("creating the 403 response for a blocked request failed: {error}"),
+    }
+    counters
+        .external_requests_blocked
+        .fetch_add(1, Ordering::Relaxed);
 }
 
 /// Whether `uri` is a request for the wallpaper's own virtual host.
@@ -705,6 +905,7 @@ impl HasWindowHandle for HwndWindowHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_PERMISSION_KIND_UNKNOWN_PERMISSION;
 
     #[test]
     fn wallpaper_host_matches_the_engine_url() {
@@ -753,6 +954,110 @@ mod tests {
     fn unparseable_uris_are_blocked() {
         assert_eq!(decide_resource("", false), ResourceDecision::Block);
         assert_eq!(decide_resource("not a uri", true), ResourceDecision::Block);
+    }
+
+    #[test]
+    fn an_unreadable_request_uri_is_blocked() {
+        // No URI means the COM getter failed: WebView2 would send the request
+        // by default, so the sandbox must block it even with network enabled.
+        assert_eq!(decide_request(None, false), ResourceDecision::Block);
+        assert_eq!(decide_request(None, true), ResourceDecision::Block);
+        assert_eq!(
+            decide_request(Some("https://wallpaper.local/app.js"), false),
+            ResourceDecision::Allow
+        );
+    }
+
+    #[test]
+    fn an_unreadable_navigation_uri_is_cancelled() {
+        let root = wallpaper_root_url();
+
+        assert!(!navigation_allowed(None, &root));
+        assert!(!navigation_allowed(Some("not a uri"), &root));
+        assert!(!navigation_allowed(Some("https://evil.example/"), &root));
+        assert!(navigation_allowed(Some(WALLPAPER_URL), &root));
+    }
+
+    #[test]
+    fn permissions_are_only_granted_to_the_wallpaper_origin() {
+        let root = wallpaper_root_url();
+        let camera = Permissions {
+            camera: true,
+            ..Default::default()
+        };
+
+        let decision = permission_decision(
+            Some(COREWEBVIEW2_PERMISSION_KIND_CAMERA),
+            Some("https://wallpaper.local"),
+            &root,
+            &camera,
+        );
+        assert_eq!(
+            decision,
+            PermissionDecision {
+                state: COREWEBVIEW2_PERMISSION_STATE_ALLOW,
+                denied: false,
+            }
+        );
+
+        // A different origin gets nothing, even for a granted kind.
+        let decision = permission_decision(
+            Some(COREWEBVIEW2_PERMISSION_KIND_CAMERA),
+            Some("https://evil.example"),
+            &root,
+            &camera,
+        );
+        assert_eq!(decision.state, COREWEBVIEW2_PERMISSION_STATE_DENY);
+        assert!(decision.denied);
+    }
+
+    #[test]
+    fn permission_getter_failures_are_denied() {
+        let root = wallpaper_root_url();
+        let everything = Permissions {
+            camera: true,
+            microphone: true,
+            geolocation: true,
+            notifications: true,
+            clipboard_read: true,
+        };
+
+        // An unreadable kind or origin must deny, never fall back to
+        // WebView2's default state.
+        for decision in [
+            permission_decision(None, Some("https://wallpaper.local"), &root, &everything),
+            permission_decision(
+                Some(COREWEBVIEW2_PERMISSION_KIND_CAMERA),
+                None,
+                &root,
+                &everything,
+            ),
+        ] {
+            assert_eq!(decision.state, COREWEBVIEW2_PERMISSION_STATE_DENY);
+            assert!(decision.denied);
+        }
+    }
+
+    #[test]
+    fn permission_kinds_outside_the_policy_are_denied() {
+        let root = wallpaper_root_url();
+        let everything = Permissions {
+            camera: true,
+            microphone: true,
+            geolocation: true,
+            notifications: true,
+            clipboard_read: true,
+        };
+
+        let decision = permission_decision(
+            Some(COREWEBVIEW2_PERMISSION_KIND_UNKNOWN_PERMISSION),
+            Some("https://wallpaper.local"),
+            &root,
+            &everything,
+        );
+
+        assert_eq!(decision.state, COREWEBVIEW2_PERMISSION_STATE_DENY);
+        assert!(decision.denied);
     }
 
     #[test]
