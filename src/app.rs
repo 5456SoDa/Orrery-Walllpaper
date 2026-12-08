@@ -23,7 +23,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{PCWSTR, w};
 
 use crate::config::Config;
-use crate::engines::{Engine, EngineManager, LibMpv, MpvEngine, check_dll};
+use crate::engines::web::{Permissions, WebEngine, WebView2};
+use crate::engines::{
+    Engine, EngineKind, EngineManager, LibMpv, MpvEngine, check_dll, engine_kind_for,
+};
 use crate::ipc::{self, Request, Response};
 use crate::library::Library;
 use crate::rules::{self, ManualOverride, PlaybackState, SystemState};
@@ -263,7 +266,8 @@ pub fn run_app_with(options: LaunchOptions) -> anyhow::Result<()> {
             monitor_label(&monitor.device, monitor.rect, monitor.primary)
         );
     }
-    let engines = create_engines(&exe_dir(), desktop.monitors(), &config);
+    let engine_kinds = engine_kinds_for(&config, &library, desktop.monitors());
+    let engines = create_engines(&exe_dir(), desktop.monitors(), &engine_kinds, &config);
 
     let mut state = AppState {
         config,
@@ -272,6 +276,7 @@ pub fn run_app_with(options: LaunchOptions) -> anyhow::Result<()> {
         library_path,
         desktop,
         engines,
+        engine_kinds,
         manual: ManualOverride::None,
         playback: PlaybackGate::default(),
     };
@@ -328,15 +333,54 @@ fn data_dir() -> PathBuf {
 // Subsystems
 // ---------------------------------------------------------------------------
 
-/// Create one mpv engine per monitor. A monitor without an engine (for
-/// example because `mpv-2.dll` is missing) is reported and skipped: the app
-/// still runs for the tray, the UI and the CLI.
-fn create_engines(exe_dir: &Path, monitors: &[MonitorInfo], config: &Config) -> EngineManager {
+/// The engine kind each monitor needs, from the wallpaper assigned to it.
+/// A monitor without a (known) wallpaper keeps the video engine.
+fn engine_kinds_for(
+    config: &Config,
+    library: &Library,
+    monitors: &[MonitorInfo],
+) -> BTreeMap<String, EngineKind> {
+    monitors
+        .iter()
+        .map(|monitor| {
+            let kind = config
+                .monitors
+                .get(&monitor.device)
+                .and_then(|monitor_config| monitor_config.wallpaper_id.as_deref())
+                .and_then(|id| library.get(id))
+                .map(|wallpaper| engine_kind_for(&wallpaper.kind))
+                .unwrap_or(EngineKind::Mpv);
+            (monitor.device.clone(), kind)
+        })
+        .collect()
+}
+
+/// Create one engine per monitor, of the kind its wallpaper needs. A monitor
+/// without an engine (for example because `mpv-2.dll` is missing for a video
+/// wallpaper) is reported and skipped: the app still runs for the tray, the UI
+/// and the CLI.
+fn create_engines(
+    exe_dir: &Path,
+    monitors: &[MonitorInfo],
+    kinds: &BTreeMap<String, EngineKind>,
+    config: &Config,
+) -> EngineManager {
     let mut engines: BTreeMap<String, Box<dyn Engine>> = BTreeMap::new();
-    match check_dll(exe_dir) {
-        Ok(dll) => {
-            for monitor in monitors {
-                match LibMpv::new(&dll) {
+    let dll = check_dll(exe_dir);
+    if let Err(error) = &dll {
+        warn!("running without video engines: {error:#}");
+    }
+    for monitor in monitors {
+        let kind = kinds
+            .get(&monitor.device)
+            .copied()
+            .unwrap_or(EngineKind::Mpv);
+        match kind {
+            EngineKind::Mpv => {
+                let Ok(dll) = &dll else {
+                    continue;
+                };
+                match LibMpv::new(dll) {
                     Ok(api) => {
                         let mut engine = MpvEngine::with_api(api, monitor.hwnd.0 as isize);
                         engine.set_muted(config.general.mute);
@@ -350,8 +394,17 @@ fn create_engines(exe_dir: &Path, monitors: &[MonitorInfo], config: &Config) -> 
                     }
                 }
             }
+            EngineKind::Web => {
+                // The WebView2 profile lives in the app's data folder, not the
+                // runtime default: a bundled app cannot write next to its exe.
+                let backend = WebView2::with_data_directory(
+                    Permissions::default(),
+                    data_dir().join("webview2"),
+                );
+                let engine = WebEngine::with_api(backend, monitor.hwnd.0 as isize);
+                engines.insert(monitor.device.clone(), Box::new(engine));
+            }
         }
-        Err(error) => warn!("running without video engines: {error:#}"),
     }
     EngineManager::new(engines)
 }
@@ -519,6 +572,9 @@ struct AppState {
     library_path: PathBuf,
     desktop: DesktopHost,
     engines: EngineManager,
+    /// The engine kind currently created for each monitor, so a wallpaper
+    /// change that needs another kind rebuilds the engines.
+    engine_kinds: BTreeMap<String, EngineKind>,
     /// The user's manual play/pause choice, which wins over the rules.
     manual: ManualOverride,
     /// The playback decision known to be in effect, so a tick only acts when
@@ -570,11 +626,29 @@ impl AppState {
     /// again afterwards (a paused app must not start playing just because a
     /// wallpaper was (re)loaded on fresh engines).
     fn apply_assignments(&mut self) -> anyhow::Result<()> {
+        self.rebuild_engines_if_kinds_changed();
         let assignments = assignments(&self.config, &self.library, self.desktop.monitors());
         let result = self.engines.apply(&assignments);
         self.playback.invalidate();
         self.handle_tick();
         result
+    }
+
+    /// Recreate the engines when the assigned wallpapers now need a different
+    /// engine kind on some monitor (a monitor switched between video and web).
+    fn rebuild_engines_if_kinds_changed(&mut self) {
+        let kinds = engine_kinds_for(&self.config, &self.library, self.desktop.monitors());
+        if kinds == self.engine_kinds {
+            return;
+        }
+        if let Err(error) = self.engines.stop_all() {
+            warn!("stopping the engines before swapping their kind failed: {error:#}");
+        }
+        // Fresh engines start playing, so the playback decision is applied to
+        // them again by the tick that follows.
+        self.playback.invalidate();
+        self.engines = create_engines(&exe_dir(), self.desktop.monitors(), &kinds, &self.config);
+        self.engine_kinds = kinds;
     }
 
     /// Persist the configuration.
@@ -818,7 +892,14 @@ impl AppState {
             error!("rebuilding the desktop windows failed: {error:#}");
             return;
         }
-        self.engines = create_engines(&exe_dir(), self.desktop.monitors(), &self.config);
+        let engine_kinds = engine_kinds_for(&self.config, &self.library, self.desktop.monitors());
+        self.engines = create_engines(
+            &exe_dir(),
+            self.desktop.monitors(),
+            &engine_kinds,
+            &self.config,
+        );
+        self.engine_kinds = engine_kinds;
         // Reloading the wallpapers re-applies the current playback decision.
         if let Err(error) = self.apply_assignments() {
             warn!("reloading the wallpapers after a rebuild failed: {error:#}");
@@ -1205,6 +1286,7 @@ mod tests {
             library_path: dir.join("library.json"),
             desktop: DesktopHost::for_test(vec![monitor("\\\\.\\DISPLAY1")]),
             engines: EngineManager::new(BTreeMap::new()),
+            engine_kinds: BTreeMap::new(),
             manual: ManualOverride::None,
             playback: PlaybackGate::default(),
         }
@@ -1218,7 +1300,7 @@ mod tests {
         web.kind = WallpaperKind::Web;
         state.library.walls.push(web);
 
-        // No engine is registered for the monitor in this test, so loading
+        // The wallpaper has no real folder or window in this test, so loading
         // fails; the binding itself must still be accepted and persisted.
         let _ = state.apply_ui_wallpaper("web", None);
 
@@ -1228,6 +1310,58 @@ mod tests {
                 .as_deref(),
             Some("web")
         );
+    }
+
+    #[test]
+    fn engine_kinds_follow_the_assigned_wallpapers() {
+        let mut config = Config::default();
+        config.monitors.insert(
+            "\\\\.\\DISPLAY1".into(),
+            MonitorConfig {
+                wallpaper_id: Some("web".into()),
+            },
+        );
+        config.monitors.insert(
+            "\\\\.\\DISPLAY2".into(),
+            MonitorConfig {
+                wallpaper_id: Some("video".into()),
+            },
+        );
+        let mut web = wallpaper("web");
+        web.kind = WallpaperKind::Web;
+        let library = Library {
+            walls: vec![web, wallpaper("video")],
+        };
+        let monitors = [
+            monitor("\\\\.\\DISPLAY1"),
+            monitor("\\\\.\\DISPLAY2"),
+            monitor("\\\\.\\DISPLAY3"),
+        ];
+
+        let kinds = engine_kinds_for(&config, &library, &monitors);
+
+        assert_eq!(kinds["\\\\.\\DISPLAY1"], EngineKind::Web);
+        assert_eq!(kinds["\\\\.\\DISPLAY2"], EngineKind::Mpv);
+        assert_eq!(
+            kinds["\\\\.\\DISPLAY3"],
+            EngineKind::Mpv,
+            "an unassigned monitor keeps the video engine"
+        );
+    }
+
+    #[test]
+    fn binding_a_web_wallpaper_switches_the_monitor_to_a_web_engine() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = app_state(dir.path());
+        let mut web = wallpaper("web");
+        web.kind = WallpaperKind::Web;
+        state.library.walls.push(web);
+
+        // Loading fails in a test (no real wallpaper folder or window), but
+        // the engine created for the monitor must be the web one.
+        let _ = state.apply_ui_wallpaper("web", None);
+
+        assert_eq!(state.engine_kinds["\\\\.\\DISPLAY1"], EngineKind::Web);
     }
 
     #[test]

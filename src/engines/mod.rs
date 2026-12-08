@@ -1,6 +1,7 @@
 //! Wallpaper playback engines: the backend trait and the per-monitor manager
 //! that owns one engine per display.
 
+pub mod factory;
 pub mod manager;
 pub mod mpv;
 pub mod mpv_api;
@@ -8,6 +9,7 @@ pub mod web;
 
 use crate::library::WallpaperEntry;
 
+pub use factory::{EngineKind, engine_kind_for};
 pub use manager::{Assignment, EngineManager};
 pub use mpv::{LibMpv, MpvEngine, check_dll, dll_path};
 pub use mpv_api::MpvApi;
