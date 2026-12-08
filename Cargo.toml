@@ -43,7 +43,12 @@ windows = { version = "0.101.0", features = [
 ] }
 
 [dev-dependencies]
+raw-window-handle = "0.6"
 tempfile = "3.27.0"
+webview2-com = "0.39"
+windows-core = "0.62"
+windows-strings = "0.5"
+wry = "0.58.2"
 
 [build-dependencies]
 slint-build = "1.19.1"
