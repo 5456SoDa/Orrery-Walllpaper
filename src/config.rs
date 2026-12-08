@@ -19,6 +19,13 @@ pub struct GeneralConfig {
     pub volume: u8,
     pub mute: bool,
     pub fps_cap: u32,
+    /// Allow web wallpapers to reach the network.
+    ///
+    /// Off by default: a downloaded web wallpaper is untrusted code. It is
+    /// config-only for now (no settings-tab control); a web view created while
+    /// it is on skips the injected network guard, and resource requests are
+    /// allowed immediately.
+    pub network_enabled: bool,
 }
 
 impl Default for GeneralConfig {
@@ -30,6 +37,7 @@ impl Default for GeneralConfig {
             volume: 50,
             mute: true,
             fps_cap: 0,
+            network_enabled: false,
         }
     }
 }
@@ -145,6 +153,18 @@ mod tests {
         let general = GeneralConfig::default();
         assert!(general.mute);
         assert_eq!(general.volume, 50);
+    }
+
+    #[test]
+    fn network_access_starts_disabled_and_round_trips() {
+        assert!(!GeneralConfig::default().network_enabled);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let mut cfg = Config::default();
+        cfg.general.network_enabled = true;
+        cfg.save_to(&path).unwrap();
+        assert!(Config::load_from(&path).general.network_enabled);
     }
 
     #[test]

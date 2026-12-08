@@ -17,8 +17,8 @@ use windows::Win32::Foundation::{
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, RegisterWindowMessageW,
-    WM_DISPLAYCHANGE, WNDCLASSW, WS_OVERLAPPED,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, MB_ICONWARNING, MB_OK, MessageBoxW,
+    RegisterClassW, RegisterWindowMessageW, WM_DISPLAYCHANGE, WNDCLASSW, WS_OVERLAPPED,
 };
 use windows::core::{PCWSTR, w};
 
@@ -267,6 +267,7 @@ pub fn run_app_with(options: LaunchOptions) -> anyhow::Result<()> {
         );
     }
     let engine_kinds = engine_kinds_for(&config, &library, desktop.monitors());
+    warn_about_missing_webview2(options.minimized, &engine_kinds);
     let engines = create_engines(&exe_dir(), desktop.monitors(), &engine_kinds, &config);
 
     let mut state = AppState {
@@ -329,6 +330,17 @@ fn data_dir() -> PathBuf {
         .unwrap_or_default()
 }
 
+/// The directory for large machine-local caches: `%LOCALAPPDATA%\Orrery`.
+///
+/// The WebView2 profile lives here, not in the roaming `%APPDATA%` folder: it
+/// is a big cache that must not be copied around with the user profile.
+fn local_data_dir() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("Orrery")
+}
+
 // ---------------------------------------------------------------------------
 // Subsystems
 // ---------------------------------------------------------------------------
@@ -367,7 +379,11 @@ fn create_engines(
 ) -> EngineManager {
     let mut engines: BTreeMap<String, Box<dyn Engine>> = BTreeMap::new();
     let dll = check_dll(exe_dir);
-    if let Err(error) = &dll {
+    // The DLL is only relevant when some monitor actually runs the video
+    // engine; a web-only setup must not warn about a missing mpv.
+    if any_monitor_needs(kinds, monitors, EngineKind::Mpv)
+        && let Err(error) = &dll
+    {
         warn!("running without video engines: {error:#}");
     }
     for monitor in monitors {
@@ -395,18 +411,77 @@ fn create_engines(
                 }
             }
             EngineKind::Web => {
-                // The WebView2 profile lives in the app's data folder, not the
-                // runtime default: a bundled app cannot write next to its exe.
-                let backend = WebView2::with_data_directory(
+                // The WebView2 profile is a large machine-local cache: keep it
+                // under %LOCALAPPDATA%, not in the roaming app data folder.
+                // A bundled app cannot write next to its exe either.
+                let mut backend = WebView2::with_data_directory(
                     Permissions::default(),
-                    data_dir().join("webview2"),
+                    local_data_dir().join("webview2"),
                 );
+                backend.set_network_enabled(config.general.network_enabled);
                 let engine = WebEngine::with_api(backend, monitor.hwnd.0 as isize);
                 engines.insert(monitor.device.clone(), Box::new(engine));
             }
         }
     }
     EngineManager::new(engines)
+}
+
+/// Whether any monitor runs an engine of `kind`.
+///
+/// A monitor missing from `kinds` defaults to the video engine, matching
+/// [`engine_kinds_for`].
+fn any_monitor_needs(
+    kinds: &BTreeMap<String, EngineKind>,
+    monitors: &[MonitorInfo],
+    kind: EngineKind,
+) -> bool {
+    monitors.iter().any(|monitor| {
+        kinds
+            .get(&monitor.device)
+            .copied()
+            .unwrap_or(EngineKind::Mpv)
+            == kind
+    })
+}
+
+/// Check the WebView2 runtime at startup and recommend installing it.
+///
+/// The warning is always logged. A dialog is only shown when a web wallpaper
+/// is configured and the app is starting visibly: autostart at logon runs
+/// minimized and must never pop a modal box.
+fn warn_about_missing_webview2(minimized: bool, kinds: &BTreeMap<String, EngineKind>) {
+    let available = webview2_available();
+    if available {
+        return;
+    }
+    warn!(
+        "the WebView2 runtime is not installed: web wallpapers will not run. \
+         Install it from https://developer.microsoft.com/microsoft-edge/webview2/"
+    );
+    if should_show_webview2_dialog(available, minimized, kinds) {
+        // SAFETY: a plain modal message box with static string literals.
+        unsafe {
+            MessageBoxW(
+                None,
+                w!(
+                    "Web wallpapers need the Microsoft Edge WebView2 runtime, which is not installed.\n\nInstall it from https://developer.microsoft.com/microsoft-edge/webview2/ and restart Orrery."
+                ),
+                w!("Orrery: WebView2 runtime missing"),
+                MB_OK | MB_ICONWARNING,
+            );
+        }
+    }
+}
+
+/// Whether the missing-runtime dialog should be shown: the runtime is absent,
+/// a web wallpaper is configured and the app is not starting minimized.
+fn should_show_webview2_dialog(
+    available: bool,
+    minimized: bool,
+    kinds: &BTreeMap<String, EngineKind>,
+) -> bool {
+    !available && !minimized && kinds.values().any(|kind| *kind == EngineKind::Web)
 }
 
 /// Forward everything received on `receiver` into the app event queue.
@@ -1126,6 +1201,59 @@ mod tests {
             primary: true,
             hwnd: HWND(std::ptr::null_mut()),
         }
+    }
+
+    #[test]
+    fn the_webview2_profile_is_machine_local() {
+        let path = local_data_dir();
+
+        assert_eq!(path.file_name().and_then(|name| name.to_str()), Some("Orrery"));
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            assert!(
+                path.starts_with(PathBuf::from(local)),
+                "{} is not under %LOCALAPPDATA%",
+                path.display()
+            );
+        }
+    }
+
+    #[test]
+    fn the_mpv_warning_only_applies_when_a_monitor_runs_video() {
+        let monitors = [monitor("\\\\.\\DISPLAY1")];
+        let mut web_only = BTreeMap::new();
+        web_only.insert("\\\\.\\DISPLAY1".to_owned(), EngineKind::Web);
+
+        assert!(!any_monitor_needs(&web_only, &monitors, EngineKind::Mpv));
+        assert!(any_monitor_needs(&web_only, &monitors, EngineKind::Web));
+
+        // A monitor without an entry falls back to the video engine.
+        assert!(any_monitor_needs(
+            &BTreeMap::new(),
+            &monitors,
+            EngineKind::Mpv
+        ));
+    }
+
+    #[test]
+    fn the_webview2_dialog_only_shows_for_a_visible_web_setup() {
+        let mut web = BTreeMap::new();
+        web.insert("\\\\.\\DISPLAY1".to_owned(), EngineKind::Web);
+        let mut video = BTreeMap::new();
+        video.insert("\\\\.\\DISPLAY1".to_owned(), EngineKind::Mpv);
+
+        assert!(should_show_webview2_dialog(false, false, &web));
+        assert!(
+            !should_show_webview2_dialog(true, false, &web),
+            "the runtime is installed"
+        );
+        assert!(
+            !should_show_webview2_dialog(false, true, &web),
+            "autostart at logon stays quiet"
+        );
+        assert!(
+            !should_show_webview2_dialog(false, false, &video),
+            "no web wallpaper is configured"
+        );
     }
 
     fn wallpaper(id: &str) -> WallpaperEntry {

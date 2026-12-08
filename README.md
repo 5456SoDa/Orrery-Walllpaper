@@ -45,6 +45,24 @@ If no instance is running, the command starts one automatically. Use
 `orrery --minimized` to start hidden in the tray (this is what autostart
 uses).
 
+## Configuration
+
+Settings are JSON files under `%APPDATA%\Orrery`: `config.json` (settings)
+and `library.json` (the wallpaper index). The settings window edits the
+common options; a few keys are file-only for now:
+
+- `general.network_enabled` (default `false`): lets web wallpapers reach the
+  network. Web wallpapers are untrusted code and stay sandboxed by default:
+  only their own folder is served, browser permissions are always denied
+  (there is no UI to grant them yet), and WebSocket/WebRTC are disabled in
+  the page. Restart Orrery after changing it.
+- `general.volume` / `general.mute`: video wallpapers only. A web wallpaper
+  controls its own audio inside the page, so the volume slider does not
+  affect it.
+
+The WebView2 profile of web wallpapers is a large machine-local cache and
+lives in `%LOCALAPPDATA%\Orrery\webview2`, not in roaming `%APPDATA%`.
+
 ## Building
 
 See [docs/BUILDING.md](docs/BUILDING.md) for prerequisites (Rust with the MSVC
