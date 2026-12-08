@@ -50,11 +50,47 @@ pub fn parse_lively_info(dir: &Path) -> Option<LivelyInfo> {
     Some(LivelyInfo {
         title: raw.title,
         description: raw.description,
-        // A relative thumbnail is relative to the wallpaper folder; an
-        // absolute one replaces the base in `Path::join`.
-        thumbnail: raw.thumbnail.map(|thumbnail| dir.join(thumbnail)),
+        // The thumbnail comes from a user-supplied file: resolve it against
+        // the wallpaper folder and reject anything that escapes or is missing.
+        thumbnail: raw
+            .thumbnail
+            .and_then(|thumbnail| resolve_thumbnail(dir, &thumbnail)),
         wallpaper_type: raw.wallpaper_type.and_then(value_as_text),
     })
+}
+
+/// Resolve a `Thumbnail` value against the wallpaper folder.
+///
+/// The value may be absolute or contain `..`, so only a path that stays
+/// inside `dir` (also after resolving symlinks) and names an existing file is
+/// accepted. Anything else is dropped instead of letting the UI read an
+/// arbitrary file from disk.
+fn resolve_thumbnail(dir: &Path, thumbnail: &str) -> Option<PathBuf> {
+    let candidate = normalize_lexically(&dir.join(thumbnail));
+    if !candidate.starts_with(normalize_lexically(dir)) || !candidate.is_file() {
+        return None;
+    }
+    // A symlink inside the folder must not point outside it either.
+    let real = candidate.canonicalize().ok()?;
+    let root = dir.canonicalize().ok()?;
+    real.starts_with(root).then_some(candidate)
+}
+
+/// Resolve `.` and `..` components without touching the file system.
+fn normalize_lexically(path: &Path) -> PathBuf {
+    use std::path::Component;
+
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
 }
 
 /// Lively writes `Type` as a number in some versions and as the enum name in
@@ -78,6 +114,7 @@ mod tests {
     #[test]
     fn parses_title_description_thumbnail_and_type() {
         let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("preview.jpg"), b"image").unwrap();
         write_info(
             dir.path(),
             r#"{
@@ -96,6 +133,33 @@ mod tests {
         assert_eq!(info.description.as_deref(), Some("Northern lights"));
         assert_eq!(info.thumbnail, Some(dir.path().join("preview.jpg")));
         assert_eq!(info.wallpaper_type.as_deref(), Some("web"));
+    }
+
+    #[test]
+    fn thumbnail_must_stay_inside_the_wallpaper_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let wall = dir.path().join("wall");
+        std::fs::create_dir(&wall).unwrap();
+        std::fs::write(dir.path().join("outside.png"), b"image").unwrap();
+
+        write_info(&wall, r#"{"Thumbnail": "../outside.png"}"#);
+        assert_eq!(parse_lively_info(&wall).unwrap().thumbnail, None);
+
+        let absolute = dir.path().join("outside.png");
+        write_info(
+            &wall,
+            &format!(r#"{{"Thumbnail": {:?}}}"#, absolute.display().to_string()),
+        );
+        assert_eq!(parse_lively_info(&wall).unwrap().thumbnail, None);
+    }
+
+    #[test]
+    fn thumbnail_must_exist() {
+        let dir = tempfile::tempdir().unwrap();
+
+        write_info(dir.path(), r#"{"Thumbnail": "missing.jpg"}"#);
+
+        assert_eq!(parse_lively_info(dir.path()).unwrap().thumbnail, None);
     }
 
     #[test]

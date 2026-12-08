@@ -103,7 +103,10 @@ impl Library {
         };
         let title = info
             .as_ref()
-            .and_then(|info| info.title.clone())
+            .and_then(|info| info.title.as_deref())
+            .map(str::trim)
+            .filter(|title| !title.is_empty())
+            .map(str::to_owned)
             .unwrap_or_else(|| display_title(&path));
         let id = Uuid::new_v4().to_string();
         self.walls.push(WallpaperEntry {
@@ -231,6 +234,7 @@ mod tests {
         let folder = dir.path().join("Aurora Sky");
         std::fs::create_dir(&folder).unwrap();
         std::fs::write(folder.join("index.html"), "<html></html>").unwrap();
+        std::fs::write(folder.join("preview.jpg"), b"image").unwrap();
         std::fs::write(
             folder.join("LivelyInfo.json"),
             r#"{"Title": "Aurora", "Thumbnail": "preview.jpg"}"#,
@@ -261,6 +265,20 @@ mod tests {
         assert_eq!(entry.kind, WallpaperKind::Web);
         assert_eq!(entry.title, "Aurora Sky");
         assert_eq!(entry.thumbnail, None);
+    }
+
+    #[test]
+    fn an_empty_lively_title_falls_back_to_the_folder_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("Aurora Sky");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("index.html"), "<html></html>").unwrap();
+        std::fs::write(folder.join("LivelyInfo.json"), r#"{"Title": "   "}"#).unwrap();
+        let mut lib = Library::default();
+
+        let id = lib.add(&folder).unwrap();
+
+        assert_eq!(lib.get(&id).unwrap().title, "Aurora Sky");
     }
 
     #[test]
