@@ -1,5 +1,7 @@
 # Orrery
 
+[![CI](https://github.com/5456SoDa/Orrery-Walllpaper/actions/workflows/ci.yml/badge.svg)](https://github.com/5456SoDa/Orrery-Walllpaper/actions/workflows/ci.yml)
+
 Orrery is a live wallpaper engine for Windows, written entirely in Rust. It embeds
 animated wallpapers behind the desktop icons, in the spirit of Lively Wallpaper,
 while keeping CPU, GPU and memory use under control.
