@@ -4,6 +4,7 @@
 pub mod manager;
 pub mod mpv;
 pub mod mpv_api;
+pub mod web;
 
 use crate::library::WallpaperEntry;
 
