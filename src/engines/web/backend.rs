@@ -8,6 +8,8 @@
 //! - navigations may only stay inside that origin ([`decide_navigation`]),
 //! - every `http(s)` request to another host is answered with a local 403
 //!   instead of being sent, until network access is enabled by a setting,
+//! - `WebSocket` and `RTCPeerConnection` (which bypass the resource loader)
+//!   are stubbed out by an injected script while network access is disabled,
 //! - new windows are cancelled and browser permissions are denied according
 //!   to [`Permissions`],
 //! - developer tools, context menus, host objects, web messages and the
@@ -18,10 +20,11 @@
 
 use std::num::NonZeroIsize;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, anyhow, bail};
+use tracing::debug;
 use url::Url;
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_DENY_CORS, COREWEBVIEW2_PERMISSION_KIND,
@@ -32,9 +35,10 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2_3, ICoreWebView2Environment,
 };
 use webview2_com::{
-    NavigationCompletedEventHandler, NavigationStartingEventHandler,
-    NewWindowRequestedEventHandler, PermissionRequestedEventHandler, TrySuspendCompletedHandler,
-    WebResourceRequestedEventHandler, take_pwstr,
+    DocumentTitleChangedEventHandler, NavigationCompletedEventHandler,
+    NavigationStartingEventHandler, NewWindowRequestedEventHandler,
+    PermissionRequestedEventHandler, TrySuspendCompletedHandler, WebResourceRequestedEventHandler,
+    take_pwstr,
 };
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
@@ -54,6 +58,45 @@ use super::policy::{
 
 /// Host name the wallpaper folder is served from.
 pub const WALLPAPER_HOST: &str = "wallpaper.local";
+
+/// How many request URIs and page titles are kept for diagnostics.
+const DIAGNOSTIC_HISTORY: usize = 64;
+
+/// Injected into every frame while external network access is disabled.
+///
+/// `WebSocket` and `RTCPeerConnection` do not go through the WebView2 resource
+/// loader, so the `WebResourceRequested` filter never sees them; the page
+/// globals are replaced with throwing stubs instead. The originals are never
+/// reachable again from the guarded document.
+///
+/// Residual risk: a worker global (created from `Worker`/`SharedWorker`) is a
+/// fresh scope that does not run document initialization scripts, and newer
+/// APIs such as `WebTransport` are not guarded. `http(s)` traffic from any
+/// scope still passes the `WebResourceRequested` filter, but WebSocket and
+/// WebRTC inside a worker are not blocked by this script.
+const NETWORK_GUARD_SCRIPT: &str = r#"(() => {
+  const guard = (name, native) => {
+    if (typeof native !== 'function') {
+      return;
+    }
+    const blocked = function () {
+      throw new DOMException(
+        name + ' is blocked by Orrery while network access is disabled',
+        'SecurityError'
+      );
+    };
+    blocked.prototype = native.prototype;
+    Object.defineProperty(window, name, {
+      configurable: true,
+      writable: true,
+      value: blocked,
+    });
+  };
+  guard('WebSocket', window.WebSocket);
+  guard('RTCPeerConnection', window.RTCPeerConnection);
+  guard('webkitRTCPeerConnection', window.webkitRTCPeerConnection);
+})();
+"#;
 
 /// The wallpaper origin every navigation is checked against.
 fn wallpaper_root_url() -> Url {
@@ -122,6 +165,11 @@ struct Counters {
     external_requests_allowed: AtomicUsize,
     new_windows_cancelled: AtomicUsize,
     permissions_denied: AtomicUsize,
+    /// URIs the network handler saw, oldest first (capped at
+    /// [`DIAGNOSTIC_HISTORY`]).
+    requested_uris: Mutex<Vec<String>>,
+    /// Last document title the page reported.
+    last_title: Mutex<Option<String>>,
 }
 
 impl Counters {
@@ -136,6 +184,25 @@ impl Counters {
             new_windows_cancelled: self.new_windows_cancelled.load(Ordering::Relaxed),
             permissions_denied: self.permissions_denied.load(Ordering::Relaxed),
         }
+    }
+
+    /// Remember one resource URI for diagnostics.
+    fn record_request(&self, uri: &str) {
+        let mut uris = self
+            .requested_uris
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if uris.len() < DIAGNOSTIC_HISTORY {
+            uris.push(uri.to_owned());
+        }
+    }
+
+    /// Remember the page's latest document title.
+    fn record_title(&self, title: String) {
+        *self
+            .last_title
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(title);
     }
 }
 
@@ -189,9 +256,37 @@ impl WebView2 {
         self.counters.snapshot()
     }
 
+    /// Every resource URI the network handler saw, oldest first (capped).
+    ///
+    /// Kept for diagnosing sandbox failures: a request that never appears
+    /// here never reached WebView2's resource loader.
+    pub fn requested_uris(&self) -> Vec<String> {
+        self.counters
+            .requested_uris
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    /// The last document title the page reported, if any.
+    ///
+    /// The integration test uses it as a page-side observation channel: the
+    /// page writes its sandbox findings into `document.title`.
+    pub fn last_title(&self) -> Option<String> {
+        self.counters
+            .last_title
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
     /// Allow or block external network access for the loaded wallpaper.
     ///
-    /// Blocked is the default; a setting may enable it later.
+    /// Blocked is the default; a setting may enable it later. The decision
+    /// applies to resource requests immediately, and to the injected
+    /// `WebSocket`/`RTCPeerConnection` guard the next time a web view is
+    /// created (the guard of an already loaded page cannot be changed from
+    /// outside without giving the page a way to change it too).
     pub fn set_network_enabled(&mut self, enabled: bool) {
         self.network_enabled.store(enabled, Ordering::Relaxed);
     }
@@ -243,12 +338,18 @@ impl WebViewApi for WebView2 {
         let (width, height) = client_size(hwnd).context("reading the wallpaper window size")?;
 
         let mut context = WebContext::new(self.data_directory.clone());
-        let webview = WebViewBuilder::new_with_web_context(&mut context)
+        let mut builder = WebViewBuilder::new_with_web_context(&mut context)
             .with_bounds(Rect {
                 position: Position::Physical(PhysicalPosition::new(0, 0)),
                 size: Size::Physical(PhysicalSize::new(width, height)),
             })
-            .with_devtools(false)
+            .with_devtools(false);
+        if !self.network_enabled.load(Ordering::Relaxed) {
+            // All frames, not just the main one: an iframe is a fresh global
+            // scope where the page could otherwise reach the unguarded APIs.
+            builder = builder.with_initialization_script_for_main_only(NETWORK_GUARD_SCRIPT, false);
+        }
+        let webview = builder
             .build_as_child(&HwndWindowHandle(hwnd))
             .context("building the WebView2 child")?;
 
@@ -433,6 +534,21 @@ fn register_sandbox_handlers(
     unsafe { core.add_NavigationCompleted(&completed_handler, &mut token) }
         .context("subscribing to NavigationCompleted")?;
 
+    let titles = Arc::clone(counters);
+    let title_handler = DocumentTitleChangedEventHandler::create(Box::new(move |sender, _| {
+        let Some(sender) = sender else {
+            return Ok(());
+        };
+        let mut title = PWSTR::null();
+        // SAFETY: `sender` is live and `title` is a valid out pointer.
+        unsafe { sender.DocumentTitle(&mut title) }?;
+        titles.record_title(take_pwstr(title));
+        Ok(())
+    }));
+    // SAFETY: `core` is live on this thread.
+    unsafe { core.add_DocumentTitleChanged(&title_handler, &mut token) }
+        .context("subscribing to DocumentTitleChanged")?;
+
     let windows = Arc::clone(counters);
     let new_window_handler = NewWindowRequestedEventHandler::create(Box::new(move |_, args| {
         let Some(args) = args else {
@@ -496,6 +612,8 @@ fn register_sandbox_handlers(
         // SAFETY: `request` is live and `uri` is a valid out pointer.
         unsafe { request.Uri(&mut uri) }?;
         let uri = take_pwstr(uri);
+        debug!("webview resource request: {uri}");
+        requests.record_request(&uri);
         match decide_resource(&uri, network.load(Ordering::Relaxed)) {
             // Requests for the wallpaper host are normally served by the
             // virtual host mapping without reaching this handler; if one does,

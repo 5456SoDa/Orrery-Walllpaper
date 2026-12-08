@@ -33,8 +33,10 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 
 const WINDOW_CLASS: PCWSTR = w!("OrreryWebviewAttachTest");
 
-/// Local page: an external image, an external fetch and a popup that the
-/// sandbox must intercept.
+/// Local page: an external image, an external fetch, a WebSocket and a WebRTC
+/// peer connection - everything the sandbox must intercept. The page writes
+/// its own findings into `document.title`, which the backend reports back
+/// through `last_title`.
 const HTML: &str = r#"<!doctype html>
 <html>
 <head><meta charset="utf-8"><title>Orrery WebView2 attach test</title></head>
@@ -42,8 +44,27 @@ const HTML: &str = r#"<!doctype html>
 <h1>Orrery WebView2 attach test</h1>
 <img src="https://example.com/pixel.png" alt="">
 <script>
-  fetch('https://example.com/leak').catch(() => {});
-  window.open('https://example.com/popup');
+  const report = [];
+  const note = (text) => {
+    report.push(text);
+    document.title = report.join('|');
+  };
+  const nonce = Math.random().toString(36).slice(2);
+  fetch('https://example.com/leak?' + nonce)
+    .then((response) => note('fetch-resolved:' + response.status))
+    .catch((error) => note('fetch-rejected:' + error.name));
+  try {
+    new WebSocket('wss://example.com/socket');
+    note('ws-opened');
+  } catch (error) {
+    note('ws-threw:' + error.name);
+  }
+  try {
+    new RTCPeerConnection();
+    note('rtc-opened');
+  } catch (error) {
+    note('rtc-threw:' + error.name);
+  }
 </script>
 </body>
 </html>
@@ -91,14 +112,56 @@ fn attaches_to_a_wallpaper_window_and_blocks_network() -> anyhow::Result<()> {
         "an external request escaped the sandbox: {stats:?}"
     );
 
+    // The page itself must observe the sandbox: the APIs that bypass
+    // WebView2's resource loader throw instead of connecting, and the blocked
+    // responses still reach the page. The HTTP status is not readable from the
+    // page: a synthetic WebView2 response does not pass the CORS check (tried
+    // with `*` and the exact origin, and with 200 as well as 403), and a
+    // no-cors response is opaque. That a request was intercepted - not silently
+    // dropped or sent - is asserted below from the handler's own URI record.
+    let deadline = Instant::now() + TIMEOUT;
+    let reported = pump_until(deadline, || {
+        backend
+            .last_title()
+            .is_some_and(|title| title.contains("fetch-"))
+    });
+    let title = backend.last_title().unwrap_or_default();
+    assert!(
+        reported,
+        "the page never observed the blocked requests (title {title:?}, requests {:?})",
+        backend.requested_uris()
+    );
+    assert!(
+        title.contains("ws-threw:SecurityError"),
+        "WebSocket was not blocked: {title:?}"
+    );
+    assert!(
+        title.contains("rtc-threw:SecurityError"),
+        "RTCPeerConnection was not blocked: {title:?}"
+    );
+    // Every external URI the page asked for must have reached the network
+    // handler: it was intercepted, not silently dropped or sent.
+    let uris = backend.requested_uris();
+    let expected = "https://example.com/leak";
+    assert!(
+        uris.iter().any(|uri| uri.starts_with(expected)),
+        "{expected} never reached the network handler: {uris:?}"
+    );
+
     // Rebinding the live web view to another folder must replace the mapping
-    // and keep serving pages.
+    // and keep serving pages. The second page also checks that a popup is
+    // cancelled, isolated from the first page's resource probes.
     let second = tempfile::tempdir()?;
     std::fs::write(
         second.path().join("index.html"),
-        "<!doctype html><title>second</title>",
+        r#"<!doctype html><title>second</title>
+<script>
+  const popup = window.open('https://example.com/popup');
+  document.title = 'popup:' + (popup ? 'object' : 'null');
+</script>"#,
     )?;
     let completed_before = backend.stats().navigations_completed;
+    let cancelled_before = backend.stats().new_windows_cancelled;
     backend.set_root(second.path())?;
     backend.navigate(&format!("{WALLPAPER_URL}?second=1"))?;
     let deadline = Instant::now() + TIMEOUT;
@@ -109,6 +172,26 @@ fn attaches_to_a_wallpaper_window_and_blocks_network() -> anyhow::Result<()> {
         backend.stats()
     );
     assert_eq!(backend.stats().navigation_failures, 0);
+    let deadline = Instant::now() + TIMEOUT;
+    assert!(
+        pump_until(deadline, || backend
+            .last_title()
+            .is_some_and(|title| title.contains("popup:"))),
+        "the second page did not report its popup result: {:?}",
+        backend.last_title()
+    );
+    assert!(
+        backend
+            .last_title()
+            .is_some_and(|title| title.contains("popup:null")),
+        "the popup was not cancelled: {:?}",
+        backend.last_title()
+    );
+    assert!(
+        backend.stats().new_windows_cancelled > cancelled_before,
+        "the new-window handler did not see the popup: {:?}",
+        backend.stats()
+    );
 
     // Hiding + suspending the live view and resuming it must work from the
     // same thread.
